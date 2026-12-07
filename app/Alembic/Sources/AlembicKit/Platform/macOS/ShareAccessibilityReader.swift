@@ -13,7 +13,7 @@ public enum ShareAccessibilitySnapshot {
     /// The app's snapshot; its children are the app's windows. `webAccessibility`
     /// sets `AXManualAccessibility` first so browsers expose web content. At
     /// `maxNodes` or past `timeBudget` seconds the walk stops and returns the
-    /// partial tree; `complete` is false then, and when a subtree was cut at `maxDepth`.
+    /// partial tree; `complete` is false then, after a failed read, and when a subtree was cut at `maxDepth`.
     public static func capture(
         pid: Int32, webAccessibility: Bool, maxNodes: Int = 4000, maxDepth: Int = 60, timeout: Float = 0.25,
         timeBudget: TimeInterval = 1.0
@@ -25,10 +25,11 @@ public enum ShareAccessibilitySnapshot {
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
 
+        var readsOK = true
         var nodes = [AXNodeSnapshot(role: kAXApplicationRole)]
         var childIndices: [[Int]] = [[]]
         var queue: [(element: AXUIElement, index: Int, depth: Int)] =
-            elements(app, kAXWindowsAttribute).map { ($0, 0, 1) }
+            elements(app, kAXWindowsAttribute, &readsOK).map { ($0, 0, 1) }
         var head = 0
         var cutAtDepth = false
         while head < queue.count, nodes.count < maxNodes, ContinuousClock.now < deadline {
@@ -36,10 +37,10 @@ public enum ShareAccessibilitySnapshot {
             head += 1
             AXUIElementSetMessagingTimeout(element, timeout)
             let index = nodes.count
-            nodes.append(node(element))
+            nodes.append(node(element, &readsOK))
             childIndices.append([])
             childIndices[parent].append(index)
-            let children = elements(element, kAXChildrenAttribute)
+            let children = elements(element, kAXChildrenAttribute, &readsOK)
             if depth < maxDepth {
                 queue += children.map { ($0, index, depth + 1) }
             } else if !children.isEmpty {
@@ -50,18 +51,22 @@ public enum ShareAccessibilitySnapshot {
         for index in nodes.indices.reversed() {
             nodes[index].children = childIndices[index].map { nodes[$0] }
         }
-        return (nodes[0], head == queue.count && !cutAtDepth)
+        return (nodes[0], readsOK && head == queue.count && !cutAtDepth)
     }
 
-    private static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
+    private static func elements(_ element: AXUIElement, _ attribute: String, _ readsOK: inout Bool) -> [AXUIElement] {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return [] }
+        let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        if ![.success, .noValue, .attributeUnsupported].contains(error) { readsOK = false }
+        guard error == .success else { return [] }
         return value as? [AXUIElement] ?? []
     }
 
-    private static func node(_ element: AXUIElement) -> AXNodeSnapshot {
+    private static func node(_ element: AXUIElement, _ readsOK: inout Bool) -> AXNodeSnapshot {
         var raw: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &raw) == .success,
+        let error = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &raw)
+        if ![.success, .noValue, .attributeUnsupported].contains(error) { readsOK = false }
+        guard error == .success,
               let values = raw as? [AnyObject], values.count == attributes.count else { return AXNodeSnapshot() }
         let strings = values.map { $0 as? String }
         var frame: CGRect?
