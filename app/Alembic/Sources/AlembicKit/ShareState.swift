@@ -22,7 +22,7 @@ public enum ShareReading: Sendable, Equatable {
 }
 
 /// Debounces share readings: 2 consecutive `.other` readings start a share,
-/// 3 consecutive other readings end it.
+/// 3 consecutive readings that are not `.other` end it.
 public struct ShareStateMachine: Sendable {
     public static let readingsToStart = 2
     public static let readingsToEnd = 3

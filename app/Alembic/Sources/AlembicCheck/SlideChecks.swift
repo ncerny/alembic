@@ -69,7 +69,7 @@ extension AlembicCheck {
                           "video and margin masked; block 3 away and far block counted")
         }
 
-        s.check("SlideFingerprint: motion over 25% of blocks masks nothing") { s in
+        s.check("SlideFingerprint: motion at 25% or more of blocks masks nothing") { s in
             // 10 columns x 22 rows = 220 of 880 blocks = exactly 25%.
             let motion = makeFingerprint([BlockPaint(bx: 0, by: 0, bw: 10, bh: 22, value: 0)])
             let current = makeFingerprint([BlockPaint(bx: 0, by: 0, bw: 10, bh: 22, value: 200)])
