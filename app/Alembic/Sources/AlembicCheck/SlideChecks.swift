@@ -417,6 +417,20 @@ extension AlembicCheck {
                      "the retried slide is saved as the first slide")
             await h.pipeline.discard()
         }
+
+        await s.checkAsync("SlidePipeline: a tick in a cancelled task starts no capture") { s in
+            let h = PipelineHarness()
+            await h.meeting.set(reading: .other(shareTarget), slide: 0)
+            var outcomes = await h.ticks(1)
+            let pipeline = h.pipeline
+            outcomes.append(await Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return await pipeline.tick()
+            }.value)
+            s.expectEqual(outcomes, [.idle, .idle], "the share is active but the cancelled tick is idle")
+            s.expectEqual(await h.meeting.captures, 0, "no screenshot after the stop")
+            await h.pipeline.discard()
+        }
     }
 
     private static func checkSlideImageFrame(_ s: CheckSuite) {

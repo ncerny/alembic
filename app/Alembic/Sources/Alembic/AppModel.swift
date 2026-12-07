@@ -571,9 +571,12 @@ final class AppModel {
     /// Stops the active session and drains all pipelines (writer closes last).
     func stop() async {
         autoStartedTarget = nil
-        // The session keeps finalizing after this; slides stop with the recording.
-        await slideRecorder?.stop()
+        // Slide polling is cancelled at once; its in-flight tick must not delay
+        // the audio stop, but it has finished by the time this returns.
+        let slides = slideRecorder
+        async let slidesStopped: Void? = slides?.stop()
         await session.stop()
+        _ = await slidesStopped
     }
 
     /// Reveals the canonical transcript file in Finder, when one exists.

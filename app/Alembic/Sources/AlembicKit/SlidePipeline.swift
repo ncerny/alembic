@@ -96,6 +96,8 @@ public actor SlidePipeline {
         }
         // Hysteresis can keep a share active through missed readings; never capture then.
         guard case .other(let target) = reading else { return .idle }
+        // Stopping cancels the polling task; start no capture after that.
+        guard !Task.isCancelled else { return .idle }
 
         guard let frame = await frames.capture(target) else { return .captureFailed }
         let at = sessionTime()
