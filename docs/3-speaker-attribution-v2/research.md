@@ -57,9 +57,9 @@ frame size is not rejected; it is unvalidated.
 
 No code path was found that would systematically attach a wrong name: two resolving outlined tiles
 are treated as ambiguity and recorded as `.noSignal` (`VisionSpeakerAttributor.swift:734-740`), and
-every gate fails closed. Unvalidated layouts that render at a calibrated frame size were not
-tested, so "no systematic wrong-name path was found" is a code-reading result, not a measurement.
-What users see is `them` everywhere.
+every runtime gate that does not match fails closed. Unvalidated layouts that render at a
+calibrated frame size were not tested, so "no systematic wrong-name path was found" is a
+code-reading result, not a measurement. What users see is `them` everywhere.
 
 ### 2-minute confirmation on a live Teams call
 
