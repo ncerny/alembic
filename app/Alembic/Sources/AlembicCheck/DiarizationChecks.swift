@@ -307,6 +307,51 @@ extension AlembicCheck {
             s.expectEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2, "no temp file left behind")
         }
 
+        await s.checkAsync("MeetingSession + SpeakerDiarizer: a line folded at stop into a speaker whose voice is opposite its own still gets that speaker's label in the files") { s in
+            let dir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            // 10 s at 0°, then 2 s at 180°: live, the second is its own speaker;
+            // at stop its cluster is too small and is folded into Speaker 1,
+            // with a similarity of -1 to that speaker's centroid.
+            let plan: [(start: Double, end: Double, deg: Double)] = [(0, 10, 0), (10, 12, 180)]
+            var audio: [Float] = []
+            for p in plan { audio += [Float](repeating: Float(0.1 + p.deg / 1000), count: Int((p.end - p.start) * 100)) }
+            let chunks = stride(from: 0, to: audio.count, by: 70).map { i in
+                AudioChunk(samples: Array(audio[i..<min(i + 70, audio.count)]), sampleRate: 100, channelCount: 1,
+                           source: .them, startTime: Double(i) / 100)
+            }
+            let them = AudioDrivenEngine(script: plan.enumerated().map {
+                TranscriptEvent(kind: .finalized, source: .them, start: $0.element.start, end: $0.element.end, text: "line \($0.offset)")
+            })
+            let you = FakeTranscriptionEngine(script: [], emitOnStart: true)
+            let source = FakeAudioSource(script: chunks, finishAfterScript: false)
+            let session = await MainActor.run {
+                MeetingSession(
+                    audioSource: source,
+                    engineFactory: { tag, _ in tag == .you ? you as any TranscriptionEngine : them },
+                    makeWriter: { try TranscriptWriter(meetingName: "Folded", directory: dir, date: fixedDate, writeReadableRender: true) },
+                    diarizer: SpeakerDiarizer(embedder: AngleEmbedder()))
+            }
+            await session.loadTargets()
+            await session.start(target: session.availableTargets.first!)
+            guard let jsonlURL = await session.outputURL, let mdURL = await session.readableURL else {
+                s.expect(false, "session opened both files"); return
+            }
+            s.expect(await waitUntil { ((try? decodeLines(jsonlURL).count) ?? 0) == 2 }, "both lines written live")
+            s.expectEqual(try decodeLines(jsonlURL).map { $0.attribution?.speaker }, ["Speaker 1", "Speaker 2"],
+                          "live, the 180° line is its own speaker")
+
+            await session.stop()
+            guard case .saved = await session.state else { s.expect(false, "session saved"); return }
+
+            s.expectEqual(try decodeLines(jsonlURL).sorted { $0.start < $1.start }.map { $0.attribution?.speaker },
+                          ["Speaker 1", "Speaker 1"], "after stop the jsonl gives both lines the final Speaker 1")
+            let md = try mdLines(mdURL)
+            s.expectEqual(md, ["[00:00:00] Speaker 1 (them): line 0", "[00:00:10] Speaker 1 (them): line 1"],
+                          "after stop the md gives both lines Speaker 1")
+            s.expect(!md.contains { $0.contains("Speaker 2") }, "no md line keeps the obsolete Speaker 2")
+        }
+
         await s.checkAsync("MeetingSession + SpeakerDiarizer: a slow embedding warns that speaker labels stopped; no line is labelled, not even the timed-out one whose embedding returns late, and the recording saves") { s in
             let dir = try makeTempDir()
             defer { try? FileManager.default.removeItem(at: dir) }

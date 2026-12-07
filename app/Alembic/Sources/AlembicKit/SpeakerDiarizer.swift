@@ -72,12 +72,15 @@ public actor SpeakerDiarizer: AttributionProvider {
     }
 
     /// Confidence is the cosine similarity to the speaker's centroid mapped
-    /// from [-1, 1] to [0, 1] and rounded to two places.
+    /// from [-1, 1] to [0, 1] and rounded to two places, with a floor of 0.01.
+    /// A label the clustering assigned is always usable: the session drops a
+    /// result whose confidence is not above 0, so without the floor a segment
+    /// opposite its (final) speaker's centroid would keep its stale live label.
     private static func result(_ label: SpeakerClustering.Label) -> SpeakerAttributionResult {
         SpeakerAttributionResult(
             displayName: nil,
             speaker: "Speaker \(label.speaker + 1)",
-            confidence: (Double((label.similarity + 1) / 2) * 100).rounded() / 100,
+            confidence: max(0.01, (Double((label.similarity + 1) / 2) * 100).rounded() / 100),
             source: "voice")
     }
 }
