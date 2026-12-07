@@ -79,7 +79,7 @@ enum SlidesCaptureProbe {
             let outcome = await pipeline.tick()
             ticks += 1
             switch outcome {
-            case .dropped: candidates += 1
+            case .dropped, .saveFailed: candidates += 1
             case .decided(let decision):
                 candidates += 1
                 if case .kept = decision { kept += 1 }

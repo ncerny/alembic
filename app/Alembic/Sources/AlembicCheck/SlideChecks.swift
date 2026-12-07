@@ -404,6 +404,19 @@ extension AlembicCheck {
             s.expectEqual(h.meeting.calls.ocr.withLock { $0 }, 1, "no OCR for the dropped candidate")
             await h.pipeline.discard()
         }
+
+        await s.checkAsync("SlidePipeline: a slide whose JPEG fails is not remembered and is saved as 01 once it settles again") { s in
+            let h = PipelineHarness()
+            await h.meeting.set(reading: .other(shareTarget), slide: 0, jpegFails: true)
+            var outcomes = await h.ticks(3)
+            s.expect(!FileManager.default.fileExists(atPath: h.folder.path), "no folder for the unsaved slide")
+            await h.meeting.set(jpegFails: false)
+            outcomes += await h.ticks(2)
+            s.expectEqual(outcomes, [.idle, .gate(.pending), .saveFailed, .gate(.pending), .decided(.kept(1))], "outcomes")
+            s.expect(FileManager.default.fileExists(atPath: h.folder.appendingPathComponent("01-alpha-plan.jpg").path),
+                     "the retried slide is saved as the first slide")
+            await h.pipeline.discard()
+        }
     }
 
     private static func checkSlideImageFrame(_ s: CheckSuite) {
@@ -445,7 +458,7 @@ private final class FrameCalls: Sendable {
 private struct FakeFrame: SlideFrame {
     let fingerprint: SlideFingerprint
     let title: String
-    let jpeg: Data
+    let jpeg: Data?
     let calls: FrameCalls
     var width: Int { 1600 }
     var height: Int { 1000 }
@@ -468,11 +481,13 @@ private actor FakeMeeting: ShareReadingSource, SlideFrameSource {
     private var reading: ShareReading = .none
     private var slideIndex = 0
     private var duringCapture: ShareReading?
+    private var jpegFails = false
     private(set) var captures = 0
     nonisolated let calls = FrameCalls()
 
-    func set(reading: ShareReading? = nil, slide: Int? = nil, duringCapture: ShareReading? = nil) {
+    func set(reading: ShareReading? = nil, slide: Int? = nil, duringCapture: ShareReading? = nil, jpegFails: Bool? = nil) {
         if let reading { self.reading = reading }
+        if let jpegFails { self.jpegFails = jpegFails }
         if let slide { slideIndex = slide }
         if let duringCapture { self.duringCapture = duringCapture }
     }
@@ -483,7 +498,7 @@ private actor FakeMeeting: ShareReadingSource, SlideFrameSource {
         captures += 1
         if let next = duringCapture { reading = next; duringCapture = nil }
         return FakeFrame(fingerprint: slide(slideIndex), title: Self.titles[slideIndex],
-                         jpeg: Data([UInt8(slideIndex + 1)]), calls: calls)
+                         jpeg: jpegFails ? nil : Data([UInt8(slideIndex + 1)]), calls: calls)
     }
 }
 

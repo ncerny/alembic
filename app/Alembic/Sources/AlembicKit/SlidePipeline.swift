@@ -50,6 +50,8 @@ public actor SlidePipeline {
         case gate(SlideChangeGate.Decision)
         /// The share changed during capture; the candidate was discarded.
         case dropped
+        /// A kept or build slide could not be saved; it is retried once it settles again.
+        case saveFailed
         case decided(SlideDeduper.Decision)
     }
 
@@ -107,13 +109,16 @@ public actor SlidePipeline {
         }
 
         let text = SlideText(lines: await frame.recognizeText())
-        let decision = deduper.decide(
-            SlideCandidate(words: text.words, title: text.title, fingerprint: frame.fingerprint))
+        let candidate = SlideCandidate(words: text.words, title: text.title, fingerprint: frame.fingerprint)
+        let decision = deduper.classify(candidate)
         var jpeg: Data?
         switch decision {
         case .kept, .build:
             jpeg = frame.jpegData()
-            if jpeg == nil { onDiagnostic("slides: JPEG encoding failed for \(decision)") }
+            if jpeg == nil {
+                onDiagnostic("slides: JPEG encoding failed for \(decision)")
+                return saveFailed()
+            }
         case .same, .blank, .notKeptCap:
             break
         }
@@ -122,8 +127,17 @@ public actor SlidePipeline {
                                 jpeg: jpeg, width: frame.width, height: frame.height)
         } catch {
             onDiagnostic("slides: manifest write failed: \(error)")
+            if jpeg != nil { return saveFailed() }
         }
+        // Remember a kept or build slide only once it is saved.
+        deduper.commit(decision, candidate)
         return .decided(decision)
+    }
+
+    /// Forgets the unsaved slide's settling so it is a candidate again once it settles.
+    private func saveFailed() -> TickOutcome {
+        gate = SlideChangeGate(configuration: configuration.gate)
+        return .saveFailed
     }
 
     /// Ticks every `pollInterval` seconds until the task is cancelled.
