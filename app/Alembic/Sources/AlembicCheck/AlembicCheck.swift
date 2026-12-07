@@ -16,6 +16,8 @@ enum Subcommand: Equatable {
     case axDump(args: [String])
     case axWatch(args: [String])
     case frameDump(args: [String])
+    case slidesCaptureProbe(args: [String])
+    case shareDump(args: [String])
     /// No subcommand argument at all — run the check suite.
     case checkSuite
     /// An unrecognized subcommand name — `main()` maps this to
@@ -40,6 +42,10 @@ enum SubcommandDispatch {
             return .axWatch(args: Array(arguments.dropFirst(2)))
         case "frame-dump":
             return .frameDump(args: Array(arguments.dropFirst(2)))
+        case "slides-capture-probe":
+            return .slidesCaptureProbe(args: Array(arguments.dropFirst(2)))
+        case "share-dump":
+            return .shareDump(args: Array(arguments.dropFirst(2)))
         default:
             return .unknown(name: arguments[1])
         }
@@ -67,6 +73,8 @@ struct AlembicCheck {
         //    <title> | --window-id <id> | --list-windows] [--out path]
         //    [--frames n] [--interval seconds] [--include-images]`
         //                                                      (FrameDumpProbe, SR-22)
+        // - `swift run AlembicCheck slides-capture-probe --window-id <id> ...` (SlidesCaptureProbe)
+        // - `swift run AlembicCheck share-dump <bundle-prefix> [--web] ...`    (ShareDumpProbe)
         //
         // Subcommand matching itself is a pure function (`SubcommandDispatch.
         // resolve`, below) so `AlembicCheck` can assert its dispatch behavior
@@ -82,11 +90,15 @@ struct AlembicCheck {
             await AXWatchProbe.run(arguments: subArgs)
         case .frameDump(let subArgs):
             await FrameDumpProbe.run(arguments: subArgs)
+        case .slidesCaptureProbe(let subArgs):
+            await SlidesCaptureProbe.run(arguments: subArgs)
+        case .shareDump(let subArgs):
+            await ShareDumpProbe.run(arguments: subArgs)
         case .unknown(let name):
             // An unrecognized subcommand must fail loudly, not silently run
             // the suite (running a diagnostic from a branch that predates it
             // would otherwise look like the diagnostic "passing" 700 checks).
-            print("AlembicCheck: unknown subcommand \"\(name)\" — expected audio-watch, ax-dump, ax-watch, or frame-dump, or no arguments for the check suite")
+            print("AlembicCheck: unknown subcommand \"\(name)\" — expected audio-watch, ax-dump, ax-watch, frame-dump, slides-capture-probe, or share-dump, or no arguments for the check suite")
             exit(64)  // EX_USAGE
         case .checkSuite:
             let suite = CheckSuite()
@@ -163,7 +175,7 @@ struct AlembicCheck {
 
         // --- ax-watch diagnostic (speaker attribution v2 discovery) ---
         checkAXWatchDiffAndRanking(s)
-        checkSlides(s)
+        await checkSlides(s)
     }
 
     // MARK: - Phase 8: pure permissions / first-run UX logic (no prompts)
@@ -3444,8 +3456,8 @@ struct AlembicCheck {
                 }
             }
             s.expect(auditedCount > 0, "Vision layering audit checked at least one file")
-            s.expectEqual(filesImportingVision, ["VisionSpeakerAttributor.swift"],
-                          "Vision is imported by exactly one file, VisionSpeakerAttributor.swift")
+            s.expectEqual(filesImportingVision.sorted(), ["SlideScreenshotter.swift", "VisionSpeakerAttributor.swift"],
+                          "Vision is imported only by VisionSpeakerAttributor.swift and the slide OCR adapter")
 
             // Top-level AlembicKit (non-Platform) must never import Vision
             // either — reuses the same non-recursive top-level scope as
@@ -5368,6 +5380,16 @@ struct AlembicCheck {
                 SubcommandDispatch.resolve(arguments: ["AlembicCheck", "audio-watch", "5"]),
                 .audioWatch(seconds: 5),
                 "audio-watch still dispatches correctly alongside frame-dump"
+            )
+            s.expectEqual(
+                SubcommandDispatch.resolve(arguments: ["AlembicCheck", "slides-capture-probe", "--window-id", "7"]),
+                .slidesCaptureProbe(args: ["--window-id", "7"]),
+                "slides-capture-probe dispatches with its sub-arguments"
+            )
+            s.expectEqual(
+                SubcommandDispatch.resolve(arguments: ["AlembicCheck", "share-dump", "com.apple.TextEdit", "--web"]),
+                .shareDump(args: ["com.apple.TextEdit", "--web"]),
+                "share-dump dispatches with its sub-arguments"
             )
             s.expectEqual(
                 SubcommandDispatch.resolve(arguments: ["AlembicCheck"]),

@@ -136,6 +136,8 @@ none are part of the automated suite.
 | `swift run AlembicCheck ax-dump [bundle-prefix] [--out path] [--max-visits n]` | Dumps the Accessibility tree of a running app (default: Teams) — used to re-derive `TeamsChatPoster`'s AX markers after a Teams UI update. | Accessibility |
 | `swift run AlembicCheck ax-watch <bundle-prefix> [--window-title <substring>] [--seconds n] [--interval seconds] [--attr name]... [--out dir] [--max-visits n]` | Snapshots an app's Accessibility tree repeatedly and reports which nodes change, appear or disappear — used to find where a meeting app exposes its active-speaker indicator. | Accessibility |
 | `swift run AlembicCheck frame-dump [bundle-prefix] [--meeting-title <title-prefix> \| --window-id <CGWindowID> \| --list-windows] [--out <path>] [--frames <n>] [--interval <seconds>] [--include-images]` | Captures live Teams meeting frames — **video only, no microphone/Speech Recognition** — and dumps OCR text/bounding boxes plus the catalogued `SpeakerLabelCatalog` regions and marker colors, to re-derive its geometry after a Teams UI change (SR-22). | **Screen Recording only** |
+| `swift run AlembicCheck slides-capture-probe --window-id <CGWindowID> [--interval <s>] [--seconds <n>] [--crop x,y,w,h] [--out <dir>]` | Runs the real slide pipeline on one window, treated as another participant's share, using one-shot captures; reports captures and kept slides. | Screen Recording |
+| `swift run AlembicCheck share-dump <bundle-prefix> [--web] [--max-nodes <n>] [--out <path>]` | Dumps a meeting app's Accessibility tree as JSON (`--web` exposes browser content) to find share markers for `ShareMarkerCatalog`. | Accessibility |
 
 `ax-watch` details: run it during a live call while different people talk.
 `summary.txt` ranks the nodes whose attributes changed most (with the titles
@@ -287,6 +289,18 @@ counts, resized, and unknown layouts fail closed.
   change beyond the `Configuration` initializer call sites in
   `Sources/AlembicKit/Platform/macOS/VisionSpeakerAttributor.swift`.
 
+### Shared-screen slides
+
+When another participant shares their screen, Alembic saves one image per
+distinct slide next to the transcript (see [Transcript output](#transcript-output)).
+
+- **On by default** (`alembic.slides.enabled`). Only another participant's
+  share is captured, never your own. Needs Accessibility to detect the share.
+- One JPEG per distinct slide: at most 60 per session, at most 1600 px wide.
+- **Status:** no meeting app's share markers are confirmed yet, so nothing is
+  captured until `ShareMarkerCatalog` gets entries from live calibration
+  ([MANUAL-VALIDATION.md §11](MANUAL-VALIDATION.md)).
+
 ## Transcript output
 
 Transcripts are written to:
@@ -342,6 +356,19 @@ deriving the timestamp from the segment `start`. When the segment carries a
 resolved `attribution.displayName`, the render instead shows
 `[hh:mm:ss] <displayName> (<source>): text`.
 
+### Slide folder
+
+Shared-screen slides go in a folder named after the transcript stem:
+`~/Documents/Alembic/<stem>/` holds `screenshots.jsonl`, a readable
+`screenshots.md`, and `NN-<slug>.jpg` images. The folder exists only once a
+slide was saved, and is removed with the transcript when a silent auto-started
+session is discarded.
+
+Each `screenshots.jsonl` line has `schemaVersion`, `id`, `at` (session-relative
+seconds, like the transcript's `start`) and `kind` (`kept`, `same`, `build`,
+`notKeptCap` or `blank`), plus, when present, `n`, `file`, `sameAs`, `title`,
+`summary`, `width` and `height`.
+
 ## Privacy
 
 Alembic's core guarantee is that **no audio and no transcript data leaves the
@@ -360,6 +387,8 @@ machine.** Recognition is performed by Apple's **on-device** `SpeechAnalyzer` /
 - Transcripts are **sensitive at rest**, stored only under `~/Documents/Alembic/`.
   The resolved path is surfaced in the UI ("Reveal in Finder") so you always
   know where your meeting is stored.
+- Slide images and their recognized text are equally **sensitive at rest**.
+  They are produced entirely on-device and stored only next to the transcript.
 
 ## Permissions
 
@@ -371,7 +400,7 @@ gate recording:
 | **Microphone** | Capture your own voice ("you"). | `NSMicrophoneUsageDescription` |
 | **Speech Recognition** | On-device transcription. | `NSSpeechRecognitionUsageDescription` |
 | **System Audio Recording** | Capture the meeting app's audio ("them") with a Core Audio process tap. Listed under *Screen & System Audio Recording › System Audio Recording Only*. Requested explicitly the first time a recording starts. | `NSAudioCaptureUsageDescription` |
-| **Screen Recording** | Enumerate capture targets and read meeting-window titles (detection, file naming); attribution video when enabled. | granted at runtime via TCC (no usage string) |
+| **Screen Recording** | Enumerate capture targets and read meeting-window titles (detection, file naming); attribution video when enabled; one-shot window screenshots for shared-screen slides. | granted at runtime via TCC (no usage string) |
 
 > **Why a process tap, not ScreenCaptureKit, for audio.** Any active
 > ScreenCaptureKit stream makes macOS treat the screen as *shared*. With
@@ -379,7 +408,12 @@ gate recording:
 > off, that silences every notification for the entire meeting. A process tap
 > is not a screen-capture session, so notifications behave normally. The
 > opt-in speaker-attribution video stream still uses ScreenCaptureKit, so it
-> still has this effect while enabled.
+> still has this effect while enabled. Slides use one-shot
+> `SCScreenshotManager` window captures instead, which were measured not to
+> mark the screen as shared ([MANUAL-VALIDATION.md §11a](MANUAL-VALIDATION.md)).
+
+**Accessibility** is optional and never required to record. It is used for the
+chat disclosure auto-post and to detect another participant's screen share.
 
 > **Screen Recording restart caveat.** macOS grants Screen Recording but
 > `CGPreflightScreenCaptureAccess()` only returns effective *after the app
