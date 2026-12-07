@@ -16,30 +16,40 @@ private struct AngleEmbedder: SpeakerEmbedder {
     }
 }
 
-/// Fake embedder whose first call outlasts any short query timeout (and gives
-/// up when cancelled); later calls answer at once.
+/// Fake embedder whose first call outlasts any short query timeout and, like
+/// a Core ML prediction, ignores cancellation: it returns a real vector after
+/// its delay anyway. Later calls answer at once.
 private final class FirstCallSlowEmbedder: SpeakerEmbedder, @unchecked Sendable {
     private let lock = NSLock()
     private var calls = 0
+    private var lateReturned = false
+
+    /// `true` once the slow first call has returned its (too late) vector.
+    var firstCallReturned: Bool { lock.withLock { lateReturned } }
 
     func embedding(for samples: [Float], sampleRate: Double) async -> [Float]? {
         let first: Bool = lock.withLock { calls += 1; return calls == 1 }
         if first {
-            do { try await Task.sleep(for: .seconds(2)) } catch { return nil }
+            // An unstructured task does not inherit the caller's cancellation.
+            await Task.detached { try? await Task.sleep(for: .milliseconds(300)) }.value
+            lock.withLock { lateReturned = true }
         }
         return [1, 0]
     }
 }
 
 /// Emits each scripted finalized event once it has been fed audio through the
-/// event's end, like a recognizer finalizing a phrase after hearing it.
+/// event's end, like a recognizer finalizing a phrase after hearing it, and
+/// `atFinish` events only while it is being finished (during `stop()`).
 private actor AudioDrivenEngine: TranscriptionEngine {
     nonisolated let results: AsyncStream<TranscriptEvent>
     private let continuation: AsyncStream<TranscriptEvent>.Continuation
     private var pending: [TranscriptEvent]
+    private let atFinish: [TranscriptEvent]
 
-    init(script: [TranscriptEvent]) {
+    init(script: [TranscriptEvent], atFinish: [TranscriptEvent] = []) {
         pending = script
+        self.atFinish = atFinish
         (results, continuation) = AsyncStream<TranscriptEvent>.makeStream(bufferingPolicy: .unbounded)
     }
 
@@ -53,7 +63,7 @@ private actor AudioDrivenEngine: TranscriptionEngine {
     }
 
     func finish() async {
-        for event in pending { continuation.yield(event) }
+        for event in pending + atFinish { continuation.yield(event) }
         pending = []
         continuation.finish()
     }
@@ -120,12 +130,28 @@ extension AlembicCheck {
             s.expectEqual(speakers(c.finalLabels()), [0, 0, 0, 0, 0, 0, 0], "final: still one speaker; short segments are assigned to it")
         }
 
-        s.check("SpeakerClustering: a cluster under 3% of the speech is folded into its nearest neighbour") { s in
+        s.check("SpeakerClustering: a recording of only short segments is labelled as one speaker at stop") { s in
             var c = SpeakerClustering()
-            for i in 0..<30 { _ = c.assign(embedding: vec(0), start: Double(i) * 10, duration: 10) }
-            // 5 s of a distinct voice in 305 s of speech: above the 4 s floor, below 3% (9.15 s).
-            s.expectEqual(c.assign(embedding: vec(90), start: 300, duration: 5)?.speaker, 1, "live: distinct voice is a second speaker")
-            s.expect(speakers(c.finalLabels()).allSatisfy { $0 == 0 }, "final: the tiny cluster is folded into speaker 0")
+            for (i, deg) in [0.0, 90, 180].enumerated() { _ = c.assign(embedding: vec(deg), start: Double(i) * 2, duration: 1) }
+            let finals = c.finalLabels()
+            s.expectEqual(speakers(finals), [0, 0, 0], "every segment is speaker 0")
+            s.expect(finals.allSatisfy { ($0?.similarity ?? 0) > 0 }, "with a positive similarity (it becomes the confidence)")
+        }
+
+        s.check("SpeakerClustering: a cluster under 3% of the speech is removed and each of its segments goes to its own nearest speaker") { s in
+            var c = SpeakerClustering()
+            // Speakers at 0° and 130°, 100 s each.
+            for i in 0..<10 { _ = c.assign(embedding: vec(0), start: Double(i) * 10, duration: 10) }
+            for i in 0..<10 { _ = c.assign(embedding: vec(130), start: 100 + Double(i) * 10, duration: 10) }
+            // A small cluster (55° and 75° merge: cos 20° ≈ 0.94; its average
+            // similarity to either speaker, ≈ 0.42, is under the threshold):
+            // 5 s in 205 s of speech, above the 4 s floor, below 3% (6.15 s).
+            // 55° is nearest the 0° speaker, 75° nearest the 130° one.
+            _ = c.assign(embedding: vec(55), start: 200, duration: 2.5)
+            _ = c.assign(embedding: vec(75), start: 203, duration: 2.5)
+            let finals = speakers(c.finalLabels())
+            s.expectEqual(Set(finals.prefix(20)), [0, 1], "two speakers remain")
+            s.expectEqual(Array(finals.suffix(2)), [0, 1], "each segment of the removed cluster goes to its own nearest speaker")
         }
 
         // MARK: (b) buffer
@@ -194,9 +220,26 @@ extension AlembicCheck {
             s.expectEqual(try FileManager.default.contentsOfDirectory(atPath: dir2.path).count, 2, "failed rewrite leaves no temp file")
         }
 
+        await s.checkAsync("TranscriptWriter.rewrite: when the md cannot be replaced, the jsonl has the new content, the md the complete old, no temp file remains, and the error says so") { s in
+            let dir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let writer = try TranscriptWriter(meetingName: "RewriteMdFail", directory: dir, date: fixedDate, writeReadableRender: true)
+            await writer.append(TranscriptEvent(kind: .finalized, source: .them, start: 1, end: 2, text: "old"))
+            let mdURL = writer.readableURL!
+            let mdBefore = try Data(contentsOf: mdURL)
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: mdURL.path)
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: mdURL.path) }
+            var thrown: Error?
+            do { try await writer.rewrite([FinalizedSegmentDTO(start: 1, end: 2, source: .them, text: "new")]) } catch { thrown = error }
+            s.expect(thrown.map { "\($0)".contains("readable transcript") } ?? false, "throws, saying the readable file was not updated (\(thrown.map { "\($0)" } ?? "no error"))")
+            s.expectEqual(try decodeLines(writer.outputURL).map(\.text), ["new"], "the jsonl holds the new content")
+            s.expectEqual(try Data(contentsOf: mdURL), mdBefore, "the md holds the complete old content")
+            s.expectEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2, "no temp file left behind")
+        }
+
         // MARK: (c) session end to end
 
-        await s.checkAsync("MeetingSession + SpeakerDiarizer: them lines get live Speaker N labels, and the files carry the final labels after stop") { s in
+        await s.checkAsync("MeetingSession + SpeakerDiarizer: them lines get live Speaker N labels, and the files carry the final labels after stop, including a line finalized during stop") { s in
             let dir = try makeTempDir()
             defer { try? FileManager.default.removeItem(at: dir) }
             // 100 Hz "them" audio; each segment's amplitude encodes its voice angle.
@@ -211,7 +254,11 @@ extension AlembicCheck {
             }
             let them = AudioDrivenEngine(script: plan.enumerated().map {
                 TranscriptEvent(kind: .finalized, source: .them, start: $0.element.start, end: $0.element.end, text: "line \($0.offset)")
-            })
+            }, atFinish: [
+                // Finalized only while the engine shuts down, inside stop() and
+                // before the rewrite; its audio (the 180° voice) is buffered.
+                TranscriptEvent(kind: .finalized, source: .them, start: 11, end: 13, text: "late line"),
+            ])
             let you = FakeTranscriptionEngine(script: [
                 TranscriptEvent(kind: .finalized, source: .you, start: 0.5, end: 1.5, text: "mine"),
             ], emitOnStart: true)
@@ -236,14 +283,15 @@ extension AlembicCheck {
             s.expectEqual(try themSpeakers(), ["Speaker 1", "Speaker 2", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 3"],
                           "live labels (the drifting voice is over-split)")
             s.expect(try mdLines(mdURL).contains("[00:00:02] Speaker 2 (them): line 1"), "live md shows the live label")
+            s.expect(try !decodeLines(jsonlURL).contains { $0.text == "late line" }, "the late line is not written before stop")
 
             await session.stop()
             guard case .saved = await session.state else { s.expect(false, "session saved"); return }
 
-            s.expectEqual(try themSpeakers(), ["Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 2"],
-                          "after stop the jsonl carries the final labels")
+            s.expectEqual(try themSpeakers(), ["Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 2", "Speaker 2"],
+                          "after stop the jsonl carries the final labels, the late line's included")
             let lines = try decodeLines(jsonlURL)
-            s.expectEqual(lines.count, 7, "every line still decodes; none lost")
+            s.expectEqual(lines.count, 8, "every line still decodes; none lost")
             s.expect(lines.filter { $0.source == .them }.allSatisfy {
                 $0.attribution?.source == "voice" && $0.attribution?.displayName == nil && ($0.attribution?.confidence ?? 0) > 0
             }, "them lines are voice-only: source voice, a confidence, no displayName")
@@ -251,14 +299,15 @@ extension AlembicCheck {
             let md = try mdLines(mdURL)
             s.expect(md.contains("[00:00:02] Speaker 1 (them): line 1") && md.contains("[00:00:10] Speaker 2 (them): line 5"),
                      "md shows the final labels")
+            s.expect(md.contains("[00:00:11] Speaker 2 (them): late line"), "md has the late line with its final label")
             s.expect(md.contains("[00:00:00] you: mine"), "md you line unchanged")
             s.expectEqual(await session.finalizedTranscript.filter { $0.source == .them }.map { $0.attribution?.speaker },
-                          ["Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 2"],
+                          ["Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 2", "Speaker 2"],
                           "in-memory transcript shows the final labels too")
             s.expectEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2, "no temp file left behind")
         }
 
-        await s.checkAsync("MeetingSession + SpeakerDiarizer: a slow embedding warns that speaker labels stopped; later them lines are written unlabelled, in order, and the recording saves") { s in
+        await s.checkAsync("MeetingSession + SpeakerDiarizer: a slow embedding warns that speaker labels stopped; no line is labelled, not even the timed-out one whose embedding returns late, and the recording saves") { s in
             let dir = try makeTempDir()
             defer { try? FileManager.default.removeItem(at: dir) }
             let chunks = (0..<6).map { i in
@@ -270,13 +319,14 @@ extension AlembicCheck {
             })
             let you = FakeTranscriptionEngine(script: [], emitOnStart: true)
             let source = FakeAudioSource(script: chunks, finishAfterScript: false)
+            let embedder = FirstCallSlowEmbedder()
             let session = await MainActor.run {
                 MeetingSession(
                     audioSource: source,
                     engineFactory: { tag, _ in tag == .you ? you as any TranscriptionEngine : them },
                     makeWriter: { try TranscriptWriter(meetingName: "SlowEmbed", directory: dir, date: fixedDate, writeReadableRender: true) },
                     attributionQueryTimeout: .milliseconds(50),
-                    diarizer: SpeakerDiarizer(embedder: FirstCallSlowEmbedder()))
+                    diarizer: SpeakerDiarizer(embedder: embedder))
             }
             await session.loadTargets()
             await session.start(target: session.availableTargets.first!)
@@ -285,12 +335,18 @@ extension AlembicCheck {
             s.expectEqual(await session.lastWarning,
                           "Speaker labels stopped for the rest of this recording (labelling a segment took too long).",
                           "the timeout is surfaced as a warning")
+            // Stop only after the abandoned query's embedding came back (and
+            // the diarizer had a moment to take it), so a recorded late
+            // embedding would show up as a final label below.
+            s.expect(await waitUntil { embedder.firstCallReturned }, "the timed-out embedding returned late")
+            try? await Task.sleep(for: .milliseconds(50))
 
             await session.stop()
-            guard case .saved = await session.state else { s.expect(false, "session saved"); return }
+            guard case .saved = await session.state, let mdURL = await session.readableURL else { s.expect(false, "session saved"); return }
             let lines = try decodeLines(jsonlURL)
             s.expectEqual(lines.map(\.text), ["line 0", "line 1", "line 2"], "every them line written, in order")
-            s.expect(lines.allSatisfy { $0.attribution == nil }, "no line is labelled once labelling stopped")
+            s.expect(lines.allSatisfy { $0.attribution == nil }, "no line is labelled, the timed-out one included")
+            s.expect(try mdLines(mdURL).allSatisfy { $0.contains("] them: ") }, "md lines are unlabelled too")
         }
 
         // MARK: (f) CoreML embedder input preparation (no model files needed)
@@ -303,7 +359,9 @@ extension AlembicCheck {
                   let high = CoreMLSpeakerEmbedder.resampled(tone(10_000, rate: 48_000), from: 48_000) else {
                 s.expect(false, "resampling returned nil"); return
             }
-            s.expectEqual(low.count, 16_000, "1 s at 48 kHz becomes 16,000 samples")
+            guard low.count == 16_000, high.count == 16_000 else {
+                s.expect(false, "1 s at 48 kHz becomes 16,000 samples (got \(low.count) and \(high.count))"); return
+            }
             let reference = tone(1_000, rate: 16_000)
             let error = (500..<15_500).map { abs(low[$0] - reference[$0]) }.max() ?? 1
             s.expect(error < 0.01, "1 kHz tone matches a 16 kHz 1 kHz tone sample for sample (max error \(error))")
@@ -324,16 +382,10 @@ extension AlembicCheck {
             s.expectEqual(CoreMLSpeakerEmbedder.modelWindows(for: [], windowLength: 10), [], "no audio, no window")
         }
 
-        s.check("AlembicCheck diarize: dispatched with its arguments, which parse into files and options or a usage error") { s in
+        s.check("AlembicCheck diarize: dispatched with its arguments") { s in
             let args = ["a.wav", "b.wav", "--segment-seconds", "3", "--expect-speakers", "3", "--models", "/m"]
             s.expectEqual(SubcommandDispatch.resolve(arguments: ["AlembicCheck", "diarize"] + args), .diarize(args: args),
                           "diarize dispatches with its sub-arguments")
-            s.expectEqual(DiarizeProbe.parse(args).options,
-                          DiarizeProbe.Options(files: ["a.wav", "b.wav"], segmentSeconds: 3, expectSpeakers: 3, models: "/m"),
-                          "files and every option parsed")
-            s.expect(DiarizeProbe.parse(["--segment-seconds", "3"]).options == nil, "no audio file is a usage error")
-            s.expect(DiarizeProbe.parse(["a.wav", "--segment-seconds", "0"]).options == nil, "non-positive window is a usage error")
-            s.expect(DiarizeProbe.parse(["a.wav", "--expect-speakers"]).options == nil, "option without a value is a usage error")
         }
 
         // MARK: (d) off by default

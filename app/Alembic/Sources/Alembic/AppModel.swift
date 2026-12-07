@@ -96,11 +96,15 @@ final class AppModel {
     @ObservationIgnored private var attributionRuntime: AttributionRuntime?
 
     /// The single most recent `attributionDiagnostics` entry (non-fatal
-    /// video-only status, e.g. "no meeting window resolved"), or why voice
-    /// speaker labels could not be engaged for this run, or `nil` when none
-    /// has fired this run. A bounded status indicator, not a log — cleared at
-    /// the start of every eligible `start()` call.
+    /// video-only status, e.g. "no meeting window resolved"), or `nil` when
+    /// none has fired this run. A bounded status indicator, not a log —
+    /// cleared at the start of every eligible `start()` call.
     private(set) var attributionDiagnostic: String?
+
+    /// Why voice speaker labels are off for this run although their toggle is
+    /// on (models missing or failing to load), or `nil`. Set and cleared by
+    /// `start()`; shown in the menu.
+    private(set) var voiceLabelsDiagnostic: String?
 
     /// The voice-diarization embedder, loaded (and warmed) by the first
     /// `start()` that engages voice speaker labels and kept for later sessions.
@@ -307,7 +311,8 @@ final class AppModel {
     ///
     /// Voice speaker labels are engaged instead when the
     /// `alembic.diarization.enabled` toggle is on and the bundled speaker
-    /// models load; the Vision gate is then skipped for the run.
+    /// models load. While that toggle is on the Vision gate is skipped for the
+    /// run, even when the models are missing or fail to load.
     func start() async {
         guard let target = selectedTarget, !isPreparingModels else { return }
 
@@ -386,15 +391,15 @@ final class AppModel {
         // `appMatch` has no `markersValidated` field, `speakerEntry` has no
         // title/hints fields — never conflate the two.
         //
-        // Voice speaker labels (opt-in, off by default): when engaged, the
-        // Vision attribution gate below is never entered for this run (no
-        // window-title probe, no `.audioPlusAttribution` video upgrade). A
-        // missing or unloadable model never blocks the recording.
+        // Voice speaker labels (opt-in, off by default): while their toggle is
+        // on, the Vision attribution gate below is never entered for this run
+        // (no window-title probe, no `.audioPlusAttribution` video upgrade),
+        // whether or not a diarizer could be made. A missing or unloadable
+        // model never blocks the recording.
+        let diarizationEnabled = UserDefaults.standard.bool(forKey: "alembic.diarization.enabled")
         let diarization: (diarizer: SpeakerDiarizer?, diagnostic: String?) =
-            UserDefaults.standard.bool(forKey: "alembic.diarization.enabled")
-                ? await prepareDiarizer()
-                : (nil, nil)
-        let attributionEnabled = diarization.diarizer == nil
+            diarizationEnabled ? await prepareDiarizer() : (nil, nil)
+        let attributionEnabled = !diarizationEnabled
             && UserDefaults.standard.bool(forKey: "alembic.attribution.enabled")
         let appMatch = MeetingAppCatalog.match(bundleID: target.id)
         let speakerEntry = SpeakerLabelCatalog.match(bundleID: target.id)
@@ -410,9 +415,9 @@ final class AppModel {
         await attributionRuntime?.cleanup()
         attributionRuntime = nil
         attributionDiagnostic = nil
+        voiceLabelsDiagnostic = diarization.diagnostic
         if let text = diarization.diagnostic {
-            attributionDiagnostic = text
-            print("[alembic] Attribution diagnostic: \(text)")
+            print("[alembic] Voice labels diagnostic: \(text)")
         }
 
         // Two independent gates, evaluated in order (§0.4/§0.5): (1) the

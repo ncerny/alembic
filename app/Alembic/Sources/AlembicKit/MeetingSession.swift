@@ -849,7 +849,8 @@ public final class MeetingSession {
         guard !finals.isEmpty else { return }
         func relabel(_ event: TranscriptEvent) -> TranscriptEvent {
             guard event.source == .them,
-                  let result = finals[event.start...max(event.start, event.end)] else { return event }
+                  let result = finals[event.start...max(event.start, event.end)],
+                  result.confidence.isFinite, result.confidence > 0 else { return event }
             return TranscriptEvent(
                 id: event.id, kind: event.kind, source: event.source,
                 start: event.start, end: event.end, text: event.text,

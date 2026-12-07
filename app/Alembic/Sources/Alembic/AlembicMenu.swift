@@ -18,7 +18,7 @@ struct AlembicMenu: View {
             Text(warning)
         }
 
-        if let diagnostic = model.attributionDiagnostic {
+        if let diagnostic = model.voiceLabelsDiagnostic {
             Text(diagnostic)
         }
 

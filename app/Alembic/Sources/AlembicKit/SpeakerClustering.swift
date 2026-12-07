@@ -9,13 +9,19 @@ import Foundation
 ///   cosine similarity to that speaker's centroid is at least `threshold`,
 ///   otherwise it starts a new speaker. Provisional; may over-split.
 /// - **Stop** (`finalLabels`): global agglomerative clustering (average linkage,
-///   cosine similarity, merge while similarity ≥ `threshold`), then clusters
-///   holding less than `max(minimumClusterSeconds, minimumClusterShare × total
-///   speech)` are folded into the nearest remaining cluster. Final speakers are
-///   numbered by first appearance in session time.
+///   cosine similarity, merge while similarity ≥ `threshold`) over the segments
+///   of `minimumSeedDuration` or longer. Then, smallest first, a speaker whose
+///   segments of `minimumSeedDuration` or longer total less than
+///   `max(minimumClusterSeconds, minimumClusterShare × all labelled speech)` is
+///   removed, and each of its segments is reassigned on its own to the nearest
+///   remaining speaker (the spike's fold; not a merge of the whole cluster
+///   into one neighbour). Final speakers are numbered by first appearance in
+///   session time.
 ///
 /// Segments shorter than `minimumSeedDuration` never start a speaker and never
-/// shape a centroid; they are assigned to the nearest speaker.
+/// shape a centroid; they are assigned to the nearest speaker. When no segment
+/// is long enough to seed a speaker, the stop pass treats the call as one
+/// speaker, as the spike did.
 public struct SpeakerClustering: Sendable {
 
     public struct Configuration: Sendable, Equatable {
@@ -24,8 +30,8 @@ public struct SpeakerClustering: Sendable {
         public var threshold: Float
         /// Segments shorter than this (seconds) are assigned only. Spike: 1.5 s.
         public var minimumSeedDuration: Double
-        /// A final cluster with less than this share of all labelled speech is
-        /// folded into its nearest neighbour. Spike: 3%.
+        /// A final speaker with less than this share of all labelled speech is
+        /// removed; its segments each go to the nearest remaining one. Spike: 3%.
         public var minimumClusterShare: Double
         /// Absolute floor for the fold rule (seconds). Spike: 4 s.
         public var minimumClusterSeconds: Double
@@ -90,12 +96,14 @@ public struct SpeakerClustering: Sendable {
     }
 
     /// Stop-time labels for every recorded segment, in arrival order. Speakers
-    /// are numbered 0, 1, … by their earliest segment start. All `nil` when no
-    /// segment is long enough to seed a speaker.
+    /// are numbered 0, 1, … by their earliest segment start. When no segment
+    /// is long enough to seed a speaker, every segment is speaker 0 with
+    /// similarity `threshold` (there is no seeded centroid to measure against;
+    /// the bar a segment needs to join a speaker stands in for it).
     public func finalLabels() -> [Label?] {
         let c = configuration
         let seeds = embeddings.indices.filter { durations[$0] >= c.minimumSeedDuration }
-        guard !seeds.isEmpty else { return embeddings.map { _ in nil } }
+        guard !seeds.isEmpty else { return embeddings.map { _ in Label(speaker: 0, similarity: c.threshold) } }
 
         // Average-linkage AHC over seed segments (Lance–Williams update).
         let n = seeds.count
@@ -120,7 +128,8 @@ public struct SpeakerClustering: Sendable {
         }
         var clusters = (0..<n).filter { alive[$0] }.map { members[$0] }
 
-        // Fold clusters below the minimum share of labelled speech, smallest first.
+        // Remove clusters below the minimum share of labelled speech, smallest
+        // first; their segments are reassigned one by one below.
         let totalSpeech = durations.reduce(0, +)
         let minimum = max(c.minimumClusterSeconds, c.minimumClusterShare * totalSpeech)
         while clusters.count > 1 {

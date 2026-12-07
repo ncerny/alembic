@@ -18,7 +18,8 @@ import AlembicKit
 ///
 /// Differences from the app: the whole input stays in the diarizer's buffer
 /// (offline, the recognizer can fall far behind the feed), and the per-segment
-/// query has no 2 s timeout; the slowest query is reported instead.
+/// query has no timeout (the app uses 5 s); the slowest query is reported
+/// instead.
 enum DiarizeProbe {
 
     struct Options: Equatable {

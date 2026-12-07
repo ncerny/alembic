@@ -165,9 +165,11 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    Text("Not used while voice labels are on.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if diarizationEnabled {
+                        Text("Not used while voice labels are on.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 } header: {
                     Text("Speaker Attribution")
                         .font(.headline)

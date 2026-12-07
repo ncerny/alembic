@@ -32,9 +32,12 @@ public actor CoreMLSpeakerEmbedder: SpeakerEmbedder {
 
     public enum LoadError: Error, CustomStringConvertible {
         case missingModel(URL)
+        /// The models loaded but the warm-up prediction produced no embedding.
+        case noEmbedding
         public var description: String {
             switch self {
             case .missingModel(let url): return "Speaker model not found: \(url.path)"
+            case .noEmbedding: return "Speaker models loaded but produced no embedding"
             }
         }
     }
@@ -68,19 +71,21 @@ public actor CoreMLSpeakerEmbedder: SpeakerEmbedder {
 
     /// Loads the models off the caller's actor and runs one warm-up window, so
     /// the first real segment does not pay the load or first-prediction cost.
-    /// Call before a session starts.
+    /// Call before a session starts. Throws, like a missing model, when the
+    /// warm-up prediction fails or yields no embedding.
     public static func load(from modelDirectory: URL) async throws -> CoreMLSpeakerEmbedder {
         let embedder = try await Task.detached(priority: .userInitiated) {
             try CoreMLSpeakerEmbedder(modelDirectory: modelDirectory)
         }.value
-        await embedder.warmUp()
+        try await embedder.warmUp()
         return embedder
     }
 
-    /// Runs one prediction on a quiet window and discards it.
-    public func warmUp() {
+    /// Runs one prediction on a quiet window and discards the result. Throws
+    /// Core ML's error, or `LoadError.noEmbedding` when there is no result.
+    public func warmUp() throws {
         let noise = (0..<Self.windowLength).map { Float(($0 * 7919) % 200 - 100) * 1e-5 }
-        _ = try? embed(windows: [noise])
+        guard try embed(windows: [noise]) != nil else { throw LoadError.noEmbedding }
     }
 
     /// The app bundle's `Resources` folder when it holds every model, else `nil`

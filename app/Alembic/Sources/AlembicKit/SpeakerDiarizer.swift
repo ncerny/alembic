@@ -44,12 +44,16 @@ public actor SpeakerDiarizer: AttributionProvider {
     }
 
     /// Provisional label for a finalized `them` segment, or `nil` when its
-    /// audio is no longer (or not yet) buffered, the embedder fails, or the
-    /// segment is too short to start the first speaker.
+    /// audio is no longer (or not yet) buffered, the embedder fails, the query
+    /// was cancelled (then the segment is not recorded), or the segment is too
+    /// short to start the first speaker.
     public func attribution(forThemSegment window: ClosedRange<Double>) async -> SpeakerAttributionResult? {
         let rate = buffer.sampleRate
         guard let samples = buffer.samples(from: window.lowerBound, to: window.upperBound),
               let embedding = await embedder.embedding(for: samples, sampleRate: rate) else { return nil }
+        // The session abandons (cancels) a query that outlives its timeout;
+        // a late embedding must not give that segment a label at stop.
+        guard !Task.isCancelled else { return nil }
         let count = clustering.segmentCount
         let label = clustering.assign(
             embedding: embedding, start: window.lowerBound, duration: window.upperBound - window.lowerBound)

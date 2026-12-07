@@ -197,11 +197,15 @@ public actor TranscriptWriter {
     /// rendered exactly as ``append(_:)-(FinalizedSegmentDTO)`` would, and
     /// closes the writer. Used once, at stop, to apply final speaker labels.
     ///
-    /// Each file is replaced atomically: the content is written and flushed to
-    /// a temporary file in the same directory, then renamed over the original.
-    /// If the process dies at any point, each file is either the complete old
-    /// or the complete new version. On a thrown error the originals are left
-    /// as they were and no temporary file remains.
+    /// Each file is replaced atomically: both new versions are first written
+    /// and flushed to temporary files in the same directory, then renamed over
+    /// the originals, `.jsonl` first. If the process dies at any point, each
+    /// file is either the complete old or the complete new version. A failure
+    /// before the first rename leaves both originals. If the `.md` rename
+    /// fails after the `.jsonl` one succeeded, the `.jsonl` (canonical) has
+    /// the new content, the `.md` keeps the old, and the thrown
+    /// ``RewriteError/readableNotUpdated(_:)`` says so. No temporary file
+    /// remains after a throw.
     public func rewrite(_ segments: [FinalizedSegmentDTO]) throws {
         close()
         let lines = segments.compactMap(Self.normalized)
@@ -210,15 +214,42 @@ public actor TranscriptWriter {
             jsonl.append(try encoder.encode(dto))
             jsonl.append(0x0A)
         }
-        try Self.replaceAtomically(outputURL, with: jsonl)
+        var staged: [(temp: URL, target: URL)] = []
+        defer { for file in staged { try? FileManager.default.removeItem(at: file.temp) } }
+        staged.append((try Self.stage(jsonl, beside: outputURL), outputURL))
         if let readableURL, let readableHeader {
             let md = readableHeader + lines.map { Self.readableLine(for: $0) + "\n" }.joined()
-            try Self.replaceAtomically(readableURL, with: Data(md.utf8))
+            staged.append((try Self.stage(Data(md.utf8), beside: readableURL), readableURL))
+        }
+        while let file = staged.first {
+            guard rename(file.temp.path, file.target.path) == 0 else {
+                // Only the `.md` can fail here after the `.jsonl` was replaced.
+                if file.target != outputURL { throw RewriteError.readableNotUpdated(file.target) }
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: file.target.path])
+            }
+            staged.removeFirst()
         }
         segmentCount = lines.count
     }
 
-    private static func replaceAtomically(_ url: URL, with data: Data) throws {
+    /// Why ``rewrite(_:)`` left the `.md` behind the `.jsonl`.
+    public enum RewriteError: Error, CustomStringConvertible {
+        /// The `.jsonl` was replaced but the readable `.md` at this URL could
+        /// not be; it still holds the live labels.
+        case readableNotUpdated(URL)
+
+        public var description: String {
+            switch self {
+            case .readableNotUpdated(let url):
+                return "the readable transcript \(url.lastPathComponent) could not be updated " +
+                    "(it keeps the live labels; the .jsonl has the final ones)"
+            }
+        }
+    }
+
+    /// Writes `data` to a new temporary file next to `url` and flushes it to
+    /// disk. Returns the temporary file; removes it again on a throw.
+    private static func stage(_ data: Data, beside url: URL) throws -> URL {
         let temp = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
@@ -229,9 +260,7 @@ public actor TranscriptWriter {
             defer { try? handle.close() }
             try handle.write(contentsOf: data)
             try handle.synchronize()
-            guard rename(temp.path, url.path) == 0 else {
-                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
-            }
+            return temp
         } catch {
             try? FileManager.default.removeItem(at: temp)
             throw error
