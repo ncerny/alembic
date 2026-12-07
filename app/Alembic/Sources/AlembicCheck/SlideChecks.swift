@@ -327,6 +327,12 @@ extension AlembicCheck {
 
                 """
             s.expectEqual(try String(contentsOf: manifest.markdownURL, encoding: .utf8), expected, "screenshots.md")
+
+            var second = ScreenshotManifest(folder: folder)
+            try second.record(.kept(1), at: 1, title: "Q3 Roadmap", summary: "", jpeg: Data([6]))
+            let secondLines = try String(contentsOf: second.jsonlURL, encoding: .utf8).split(separator: "\n")
+            s.expectEqual(try secondLines.map { try JSONDecoder().decode(ScreenshotManifestEvent.self, from: Data($0.utf8)).id },
+                          ["s0001"], "a new writer starts a fresh JSONL")
         }
     }
 }

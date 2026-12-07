@@ -51,7 +51,7 @@ public enum ScreenshotManifestError: Error, Equatable {
 
 /// Writes one session's slide folder: JPEGs, `screenshots.jsonl` and
 /// `screenshots.md`. The folder is created on the first kept slide; events
-/// before that are dropped.
+/// before that are dropped. The first event starts a fresh `screenshots.jsonl`.
 public struct ScreenshotManifest: Sendable {
     public let folder: URL
     public private(set) var events: [ScreenshotManifestEvent] = []
@@ -110,7 +110,9 @@ public struct ScreenshotManifest: Sendable {
         encoder.outputFormatting = [.sortedKeys]
         var line = try encoder.encode(event)
         line.append(0x0A)
-        if !FileManager.default.fileExists(atPath: jsonlURL.path) {
+        if events.isEmpty {
+            try Data().write(to: jsonlURL)
+        } else if !FileManager.default.fileExists(atPath: jsonlURL.path) {
             FileManager.default.createFile(atPath: jsonlURL.path, contents: nil)
         }
         let handle = try FileHandle(forWritingTo: jsonlURL)
