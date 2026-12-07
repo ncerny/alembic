@@ -29,12 +29,13 @@ public actor SlideRecorder {
         task = Task(priority: .utility) { await pipeline.run() }
     }
 
-    /// Stops polling and waits for the current tick to finish.
+    /// Stops polling and waits for the current tick to finish. Concurrent
+    /// callers all wait for the same task.
     public func stop() async {
         guard let task else { return }
-        self.task = nil
         task.cancel()
         await task.value
+        if self.task == task { self.task = nil }
     }
 
     /// Stops polling and deletes the session's slide folder.
