@@ -283,9 +283,11 @@ It works with any meeting app; it does not know names.
   re-clusters every segment of the call and rewrites both transcript files with
   the **final labels, which can differ from the live ones**.
 - While voice labels are on, the Vision speaker-attribution path below is not
-  used for that recording (no video capture, so notifications are not silenced).
-- If the models are missing or fail to load, the recording starts without
-  labels, and the menu shows the reason. The first recording after launch loads
+  used for that recording (no video capture, so notifications are not silenced),
+  even if the speaker models are missing or fail to load.
+- If the models are missing, fail to load, or cannot produce an embedding in a
+  warm-up run, the recording starts without labels, and the menu shows why
+  voice labels are off. The first recording after launch loads
   the models (about 0.8 s on a cold cache, measured on an Apple silicon Mac);
   later recordings reuse them.
 
@@ -293,12 +295,20 @@ Known limits:
 
 - A recognizer segment that spans two speakers gets one label.
 - Segments shorter than 1.5 s never start a new speaker; they join the nearest one.
-- A speaker with less than max(4 s, 3%) of the call's labelled speech is folded
-  into the nearest speaker.
+  A recording made only of such short segments is labelled as one speaker at stop.
+- A speaker whose segments of 1.5 s or longer total less than max(4 s, 3% of
+  all labelled speech) is removed at stop, and each of its segments is
+  reassigned to the nearest remaining speaker.
 - Similar voices can merge into one speaker.
 - Live labels can differ from the final ones written at stop.
 - If labelling one segment takes longer than 5 s, labelling stops for the rest
-  of that recording, and the menu shows a warning.
+  of that recording, and the menu shows a warning. That segment stays unlabelled.
+- Stopping a very long recording can take seconds while labels are finalized:
+  0.74 s at 1,000 segments of 1.5 s or longer, 7.9 s at 2,000 (optimized build,
+  synthetic 256-value embeddings, Apple silicon; tracked as GitHub issue #27).
+- If the final labels cannot be written to the `.md` after the `.jsonl` was
+  updated, the `.jsonl` has the final labels, the `.md` keeps the live ones,
+  and the menu warning says the readable file could not be updated.
 - When audio is dropped under load, the recognizer's clock shifts and segment
   windows can cut the wrong audio.
 

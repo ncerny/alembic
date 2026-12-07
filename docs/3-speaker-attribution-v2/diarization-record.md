@@ -50,9 +50,9 @@ and the app wiring:
 | Parameter | Value | What it does |
 |---|---|---|
 | `threshold` | 0.5 (cosine similarity) | Live: a segment joins the nearest speaker if its similarity to that speaker's centroid is at least this, else it starts a new speaker. Stop: average-linkage clustering merges clusters while their similarity is at least this. |
-| `minimumSeedDuration` | 1.5 s | Shorter segments never start a speaker or shape a centroid; they are assigned to the nearest speaker. |
-| `minimumClusterShare` | 0.03 | At stop, a cluster holding less than this share of all labelled speech is folded into its nearest neighbour (smallest first). |
-| `minimumClusterSeconds` | 4 s | Absolute floor for the fold rule: the cut-off is max(4 s, 3% of labelled speech). |
+| `minimumSeedDuration` | 1.5 s | Shorter segments never start a speaker or shape a centroid; they are assigned to the nearest speaker. When no segment reaches it, the stop pass labels every segment as one speaker (as the spike did). |
+| `minimumClusterShare` | 0.03 | At stop, smallest first, a speaker whose segments of 1.5 s or longer total less than max(4 s, 3% of all labelled speech) is removed, and each of its segments is reassigned to the nearest remaining speaker (per segment, as in the spike; not merged as a unit). |
+| `minimumClusterSeconds` | 4 s | Absolute floor for that rule: the cut-off is max(4 s, 3% of all labelled speech). |
 | `SpeakerDiarizer` `bufferSeconds` | 120 s | In-memory rolling buffer of `them` audio from which segment windows are cut. |
 | Per-segment query timeout | 5 s (`AppModel.diarizationQueryTimeout`) | Budget for one segment's embedding + label. On the first timeout the session stops labelling for the rest of the recording (existing circuit breaker) and shows a warning. |
 
@@ -114,19 +114,23 @@ Measured on an Apple silicon Mac (spike and `AlembicCheck diarize`), not inside 
 - Model load: 0.8 s cold, 0.06 s cached (load plus one warm-up window). The app loads once per
   launch, before the first labelled recording starts, and reuses the loaded models.
 - Stop-time re-cluster: under 1 s for about 900 segments (the 62-minute clip). It grows roughly with
-  the cube of the segment count.
+  the cube of the segment count, so stopping a very long recording can take seconds while labels are
+  finalized: 0.74 s at 1,000 segments of 1.5 s or longer, 7.9 s at 2,000 (optimized build, synthetic
+  256-value embeddings, Apple silicon). Tracked as GitHub issue #27.
 - Memory: about 37 MB with the models loaded (spike, load only). App memory during a call was not
   measured; the per-call state is the 120 s audio buffer plus 256 floats per segment.
 
 ## Known limits
 
 - A recognizer segment that spans two speakers gets one label (no segmentation model).
-- Segments under 1.5 s never start a speaker; they are assigned to the nearest one.
-- A speaker with less than max(4 s, 3%) of the call's labelled speech is folded into the nearest
-  speaker.
+- Segments under 1.5 s never start a speaker; they are assigned to the nearest one. A recording made
+  only of such segments is labelled as one speaker at stop.
+- A speaker whose segments of 1.5 s or longer total less than max(4 s, 3% of all labelled speech)
+  is removed at stop, and each of its segments is reassigned to the nearest remaining speaker.
 - Similar voices can merge (in the spike, two synthetic same-gender `say` voices merged below τ 0.5).
 - Live labels can differ from the final ones written at stop.
-- After one per-segment timeout, labelling stops for the rest of that recording.
+- After one per-segment timeout, labelling stops for the rest of that recording; the timed-out
+  segment stays unlabelled even if its embedding arrives later.
 - When audio is dropped under load, the recognizer's clock shifts relative to the captured audio,
   and segment windows then cut the wrong audio (a pre-existing timing issue, not specific to
   diarization).
