@@ -176,6 +176,21 @@ extension AlembicCheck {
             s.expectEqual(results, [.kept(1), .kept(2), .same(1), .build(2), .same(2), .kept(3), .same(2), .same(2)], "sequence")
         }
 
+        s.check("SlideDeduper: a return to an earlier slide is not a build of the last") { s in
+            var d = SlideDeduper()
+            let full = SlideCandidate(words: words("p", 0..<20), title: "Plan", fingerprint: slide(0))
+            let part = SlideCandidate(words: words("p", 0..<8), title: "Plan", fingerprint: slide(1))
+            s.expectEqual([full, part, full].map { d.decide($0) }, [.kept(1), .kept(2), .same(1)], "sequence")
+        }
+
+        s.check("SlideDeduper: classify records nothing until commit") { s in
+            var d = SlideDeduper()
+            let a = SlideCandidate(words: words("a", 0..<10), title: "Intro", fingerprint: slide(0))
+            s.expectEqual([d.classify(a), d.classify(a)], [.kept(1), .kept(1)], "uncommitted")
+            d.commit(.kept(1), a)
+            s.expectEqual(d.classify(a), .same(1), "after commit")
+        }
+
         s.check("SlideDeduper: low-text slides compare by fingerprint; blank; cap at 60") { s in
             var d = SlideDeduper()
             let imageA = SlideCandidate(words: ["logo"], title: nil, fingerprint: slide(0))

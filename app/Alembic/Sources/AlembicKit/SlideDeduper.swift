@@ -66,21 +66,40 @@ public struct SlideDeduper: Sendable {
 
     /// Classifies `candidate` and records it when it is kept or a build.
     public mutating func decide(_ candidate: SlideCandidate) -> Decision {
+        let decision = classify(candidate)
+        commit(decision, candidate)
+        return decision
+    }
+
+    /// Returns what `decide` would, without recording anything. A repeat of an
+    /// earlier kept slide wins over a build of the last one.
+    public func classify(_ candidate: SlideCandidate) -> Decision {
         let c = configuration
         if candidate.fingerprint.isBlank(configuration: c.fingerprint) { return .blank }
 
-        if let last = kept.last, isBuild(of: last, candidate) {
-            kept[kept.count - 1] = SlideCandidate(words: candidate.words, title: last.title, fingerprint: candidate.fingerprint)
-            return .build(kept.count)
-        }
-
-        for index in kept.indices.reversed() where isSame(kept[index], candidate) {
-            return .same(index + 1)
+        if let last = kept.last {
+            for index in kept.indices.dropLast().reversed() where isSame(kept[index], candidate) {
+                return .same(index + 1)
+            }
+            if isBuild(of: last, candidate) { return .build(kept.count) }
+            if isSame(last, candidate) { return .same(kept.count) }
         }
 
         guard kept.count < c.maxKept else { return .notKeptCap }
-        kept.append(candidate)
-        return .kept(kept.count)
+        return .kept(kept.count + 1)
+    }
+
+    /// Records `candidate` for a `.kept` or `.build` decision from `classify`;
+    /// other decisions, and ones that no longer fit the kept slides, change nothing.
+    public mutating func commit(_ decision: Decision, _ candidate: SlideCandidate) {
+        switch decision {
+        case .kept(let n) where n == kept.count + 1:
+            kept.append(candidate)
+        case .build(let n) where kept.indices.contains(n - 1):
+            kept[n - 1] = SlideCandidate(words: candidate.words, title: kept[n - 1].title, fingerprint: candidate.fingerprint)
+        default:
+            break
+        }
     }
 
     private func isBuild(of last: SlideCandidate, _ candidate: SlideCandidate) -> Bool {
