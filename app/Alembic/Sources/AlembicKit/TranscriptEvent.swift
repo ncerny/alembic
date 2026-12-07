@@ -19,6 +19,7 @@ public enum TranscriptKind: String, Sendable, Codable, Hashable, CaseIterable {
 ///
 /// - `"asr"`     — the speech recognizer itself (default today).
 /// - `"vision"`  — speaker attribution via on-device Vision OCR.
+/// - `"voice"`   — a `Speaker N` label from on-device voice diarization.
 /// - `"graph"`   — Microsoft Graph roster names (deferred).
 ///
 /// Carrying a free-form `source: String` plus an optional `confidence` keeps the
@@ -47,10 +48,16 @@ public struct TranscriptAttribution: Sendable, Codable, Hashable {
     /// normalize.
     public let displayName: String?
 
-    public init(source: String, confidence: Double? = nil, displayName: String? = nil) {
+    /// Optional session-stable voice label (`"Speaker N"`) from on-device
+    /// diarization. Additive and optional like `displayName`: omitted from
+    /// JSON when `nil`, so existing shapes encode and decode unchanged.
+    public let speaker: String?
+
+    public init(source: String, confidence: Double? = nil, displayName: String? = nil, speaker: String? = nil) {
         self.source = source
         self.confidence = confidence
         self.displayName = displayName
+        self.speaker = speaker
     }
 }
 

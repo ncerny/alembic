@@ -1,0 +1,290 @@
+import Foundation
+import AlembicKit
+
+// Checks for voice diarization: clustering, the rolling buffer, the
+// stop-time rewrite, and the session end to end with a fake embedder.
+
+/// Fake embedder: reads the angle (degrees) encoded in a constant-amplitude
+/// stretch of audio as `amplitude = 0.1 + angle / 1000` and returns the unit
+/// vector at that angle, so a test chooses each segment's "voice" by its audio.
+private struct AngleEmbedder: SpeakerEmbedder {
+    func embedding(for samples: [Float], sampleRate: Double) async -> [Float]? {
+        guard !samples.isEmpty else { return nil }
+        let mean = Double(samples.reduce(0, +)) / Double(samples.count)
+        let radians = (mean - 0.1) * 1000 * .pi / 180
+        return [Float(cos(radians)), Float(sin(radians))]
+    }
+}
+
+/// Emits each scripted finalized event once it has been fed audio through the
+/// event's end, like a recognizer finalizing a phrase after hearing it.
+private actor AudioDrivenEngine: TranscriptionEngine {
+    nonisolated let results: AsyncStream<TranscriptEvent>
+    private let continuation: AsyncStream<TranscriptEvent>.Continuation
+    private var pending: [TranscriptEvent]
+
+    init(script: [TranscriptEvent]) {
+        pending = script
+        (results, continuation) = AsyncStream<TranscriptEvent>.makeStream(bufferingPolicy: .unbounded)
+    }
+
+    func start() async throws {}
+
+    func append(_ chunk: AudioChunk) async {
+        while let next = pending.first, next.end <= chunk.endTime + 1e-9 {
+            continuation.yield(next)
+            pending.removeFirst()
+        }
+    }
+
+    func finish() async {
+        for event in pending { continuation.yield(event) }
+        pending = []
+        continuation.finish()
+    }
+}
+
+extension AlembicCheck {
+    static func checkDiarization(_ s: CheckSuite) async {
+        func vec(_ degrees: Double) -> [Float] {
+            let r = degrees * .pi / 180
+            return [Float(cos(r)), Float(sin(r))]
+        }
+        func speakers(_ labels: [SpeakerClustering.Label?]) -> [Int?] { labels.map { $0?.speaker } }
+        func makeTempDir() throws -> URL {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("alembic-diarization-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        @Sendable func decodeLines(_ url: URL) throws -> [FinalizedSegmentDTO] {
+            try String(contentsOf: url, encoding: .utf8)
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { try JSONDecoder().decode(FinalizedSegmentDTO.self, from: Data($0.utf8)) }
+        }
+        /// `.md` segment lines (everything after the frontmatter's closing `---`).
+        func mdLines(_ url: URL) throws -> [String] {
+            let lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n")
+            let close = lines.indices.filter { lines[$0] == "---" }.dropFirst().first ?? -1
+            return lines[(close + 1)...].filter { !$0.isEmpty }
+        }
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // MARK: (a) clustering
+
+        s.check("SpeakerClustering: two interleaved voices get two stable labels, numbered by first appearance in time") { s in
+            var c = SpeakerClustering()
+            // Arrival order puts B (t=2) before A (t=0), as a slow finalization could.
+            let segments: [(deg: Double, start: Double)] = [(0, 2), (90, 0), (90, 4), (0, 6), (90, 8), (0, 10)]
+            let live = segments.map { c.assign(embedding: vec($0.deg), start: $0.start, duration: 2)?.speaker }
+            s.expectEqual(live, [0, 1, 1, 0, 1, 0], "live: one label per voice, numbered by arrival")
+            s.expectEqual(speakers(c.finalLabels()), [1, 0, 0, 1, 0, 1], "final: same two groups, A (earliest at t=0) is speaker 0")
+        }
+
+        s.check("SpeakerClustering: a voice the live pass over-split is merged by the stop-time re-cluster") { s in
+            var c = SpeakerClustering()
+            // 0° and 62° are below the 0.5 similarity threshold (cos 62° ≈ 0.47),
+            // but the same voice keeps landing between them. 10 s each, so the
+            // split-off piece is too big for the small-cluster fold to hide.
+            let live = [0.0, 62, 25, 30, 35].enumerated().map {
+                c.assign(embedding: vec($0.element), start: Double($0.offset) * 10, duration: 10)?.speaker
+            }
+            s.expectEqual(live, [0, 1, 0, 0, 0], "live pass split the drifting voice into two speakers")
+            s.expectEqual(speakers(c.finalLabels()), [0, 0, 0, 0, 0], "stop-time re-cluster merges it into one")
+        }
+
+        s.check("SpeakerClustering: a segment shorter than the seed minimum never creates a speaker") { s in
+            var c = SpeakerClustering()
+            s.expect(c.assign(embedding: vec(90), start: 0, duration: 1) == nil, "short first segment: no live label, no speaker")
+            s.expectEqual(c.assign(embedding: vec(0), start: 1, duration: 5)?.speaker, 0, "long segment seeds speaker 0")
+            // Four short turns of a different voice: 4.8 s together, enough to
+            // survive the fold if short segments could form a cluster.
+            let shorts = (0..<4).map { c.assign(embedding: vec(180), start: 6 + Double($0) * 1.5, duration: 1.2)?.speaker }
+            s.expectEqual(shorts, [0, 0, 0, 0], "short, dissimilar segments join the nearest speaker live")
+            _ = c.assign(embedding: vec(0), start: 12, duration: 5)
+            s.expectEqual(speakers(c.finalLabels()), [0, 0, 0, 0, 0, 0, 0], "final: still one speaker; short segments are assigned to it")
+        }
+
+        s.check("SpeakerClustering: a cluster under 3% of the speech is folded into its nearest neighbour") { s in
+            var c = SpeakerClustering()
+            for i in 0..<30 { _ = c.assign(embedding: vec(0), start: Double(i) * 10, duration: 10) }
+            // 5 s of a distinct voice in 305 s of speech: above the 4 s floor, below 3% (9.15 s).
+            s.expectEqual(c.assign(embedding: vec(90), start: 300, duration: 5)?.speaker, 1, "live: distinct voice is a second speaker")
+            s.expect(speakers(c.finalLabels()).allSatisfy { $0 == 0 }, "final: the tiny cluster is folded into speaker 0")
+        }
+
+        // MARK: (b) buffer
+
+        s.check("RollingAudioBuffer: cuts exact samples across chunk boundaries; evicted or future windows are nil") { s in
+            var b = RollingAudioBuffer(capacitySeconds: 2) // 20 samples at 10 Hz
+            func ramp(_ from: Int, _ count: Int) -> [Float] { (from..<(from + count)).map(Float.init) }
+            b.append(ramp(0, 7), sampleRate: 10, startTime: 0)
+            b.append(ramp(7, 7), sampleRate: 10, startTime: 0.7)
+            s.expectEqual(b.samples(from: 0.5, to: 1.0), ramp(5, 5), "window spanning two chunks")
+            s.expect(b.samples(from: 1.0, to: 1.6) == nil, "window past the newest audio is nil")
+            b.append(ramp(14, 14), sampleRate: 10, startTime: 1.4) // 28 samples: 0.0–0.8 s evicted
+            s.expect(b.samples(from: 0.5, to: 1.0) == nil, "window reaching into evicted audio is nil")
+            s.expectEqual(b.samples(from: 0.8, to: 2.8), ramp(8, 20), "the full retained window wraps the ring correctly")
+        }
+
+        // MARK: (e) atomic rewrite
+
+        await s.checkAsync("TranscriptWriter.rewrite replaces both files completely, leaves no temp file, and a failed rewrite keeps the originals") { s in
+            let dir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let writer = try TranscriptWriter(meetingName: "Rewrite", directory: dir, date: fixedDate, writeReadableRender: true)
+            await writer.append(TranscriptEvent(kind: .finalized, source: .you, start: 0, end: 1, text: "hello"))
+            await writer.append(TranscriptEvent(kind: .finalized, source: .them, start: 1, end: 2, text: "hi",
+                                                attribution: TranscriptAttribution(source: "voice", confidence: 0.9, speaker: "Speaker 2")))
+            await writer.append(TranscriptEvent(kind: .finalized, source: .them, start: 2, end: 3, text: "there"))
+            let voice = { (speaker: String) in TranscriptAttribution(source: "voice", confidence: 0.8, speaker: speaker) }
+            // A reader that opened the file before the rewrite (e.g. a sync tool) must
+            // keep seeing the complete old file, never a truncated or half-new one.
+            let liveBytes = try Data(contentsOf: writer.outputURL)
+            let reader = try FileHandle(forReadingFrom: writer.outputURL)
+            defer { try? reader.close() }
+            try await writer.rewrite([
+                FinalizedSegmentDTO(start: 0, end: 1, source: .you, text: "hello"),
+                FinalizedSegmentDTO(start: 1, end: 2, source: .them, text: "hi", attribution: voice("Speaker 1")),
+                FinalizedSegmentDTO(start: 2, end: 3, source: .them, text: "there",
+                                    attribution: TranscriptAttribution(source: "ax+voice", confidence: 0.9, displayName: "Jane Doe", speaker: "Speaker 1")),
+            ])
+            s.expectEqual(try reader.readToEnd(), liveBytes, "an earlier reader still sees the complete old file (replaced, not overwritten)")
+            let dtos = try decodeLines(writer.outputURL)
+            s.expectEqual(dtos.map(\.attribution?.speaker), [nil, "Speaker 1", "Speaker 1"], "jsonl holds exactly the rewritten segments")
+            s.expectEqual(try mdLines(writer.readableURL!), [
+                "[00:00:00] you: hello",
+                "[00:00:01] Speaker 1 (them): hi",
+                "[00:00:02] Jane Doe (them): there",
+            ], "md re-rendered: speaker label without a name, the name when there is one")
+            let md = try String(contentsOf: writer.readableURL!, encoding: .utf8)
+            s.expect(md.hasPrefix("---\n"), "md keeps its frontmatter")
+            let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+            s.expectEqual(names, [writer.outputURL.lastPathComponent, writer.readableURL!.lastPathComponent].sorted(), "no temp file left behind")
+
+            // Failure after the temp file is written: the jsonl is immutable, so the rename fails.
+            let dir2 = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir2) }
+            let writer2 = try TranscriptWriter(meetingName: "RewriteFail", directory: dir2, date: fixedDate, writeReadableRender: true)
+            await writer2.append(TranscriptEvent(kind: .finalized, source: .them, start: 1, end: 2, text: "keep me"))
+            let jsonlBefore = try Data(contentsOf: writer2.outputURL)
+            let mdBefore = try Data(contentsOf: writer2.readableURL!)
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: writer2.outputURL.path)
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: writer2.outputURL.path) }
+            var threw = false
+            do { try await writer2.rewrite([FinalizedSegmentDTO(start: 1, end: 2, source: .them, text: "new")]) } catch { threw = true }
+            s.expect(threw, "rewrite that cannot replace the jsonl throws")
+            s.expectEqual(try Data(contentsOf: writer2.outputURL), jsonlBefore, "failed rewrite leaves the jsonl intact")
+            s.expectEqual(try Data(contentsOf: writer2.readableURL!), mdBefore, "failed rewrite leaves the md intact")
+            s.expectEqual(try FileManager.default.contentsOfDirectory(atPath: dir2.path).count, 2, "failed rewrite leaves no temp file")
+        }
+
+        // MARK: (c) session end to end
+
+        await s.checkAsync("MeetingSession + SpeakerDiarizer: them lines get live Speaker N labels, and the files carry the final labels after stop") { s in
+            let dir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            // 100 Hz "them" audio; each segment's amplitude encodes its voice angle.
+            let plan: [(start: Double, end: Double, deg: Double)] = [
+                (0, 2, 0), (2, 4, 62), (4, 6, 25), (6, 8, 30), (8, 10, 35), (10, 15, 180),
+            ]
+            var audio: [Float] = []
+            for p in plan { audio += [Float](repeating: Float(0.1 + p.deg / 1000), count: Int((p.end - p.start) * 100)) }
+            let chunks = stride(from: 0, to: audio.count, by: 70).map { i in
+                AudioChunk(samples: Array(audio[i..<min(i + 70, audio.count)]), sampleRate: 100, channelCount: 1,
+                           source: .them, startTime: Double(i) / 100)
+            }
+            let them = AudioDrivenEngine(script: plan.enumerated().map {
+                TranscriptEvent(kind: .finalized, source: .them, start: $0.element.start, end: $0.element.end, text: "line \($0.offset)")
+            })
+            let you = FakeTranscriptionEngine(script: [
+                TranscriptEvent(kind: .finalized, source: .you, start: 0.5, end: 1.5, text: "mine"),
+            ], emitOnStart: true)
+            let source = FakeAudioSource(script: chunks, finishAfterScript: false)
+            let session = await MainActor.run {
+                MeetingSession(
+                    audioSource: source,
+                    engineFactory: { tag, _ in tag == .you ? you as any TranscriptionEngine : them },
+                    makeWriter: { try TranscriptWriter(meetingName: "Diarized", directory: dir, date: fixedDate, writeReadableRender: true) },
+                    diarizer: SpeakerDiarizer(embedder: AngleEmbedder()))
+            }
+            await session.loadTargets()
+            await session.start(target: session.availableTargets.first!)
+            guard let jsonlURL = await session.outputURL, let mdURL = await session.readableURL else {
+                s.expect(false, "session opened both files"); return
+            }
+            s.expect(await waitUntil { ((try? decodeLines(jsonlURL).count) ?? 0) == 7 }, "all seven lines written live")
+
+            func themSpeakers() throws -> [String?] {
+                try decodeLines(jsonlURL).filter { $0.source == .them }.sorted { $0.start < $1.start }.map { $0.attribution?.speaker }
+            }
+            s.expectEqual(try themSpeakers(), ["Speaker 1", "Speaker 2", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 3"],
+                          "live labels (the drifting voice is over-split)")
+            s.expect(try mdLines(mdURL).contains("[00:00:02] Speaker 2 (them): line 1"), "live md shows the live label")
+
+            await session.stop()
+            guard case .saved = await session.state else { s.expect(false, "session saved"); return }
+
+            s.expectEqual(try themSpeakers(), ["Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 2"],
+                          "after stop the jsonl carries the final labels")
+            let lines = try decodeLines(jsonlURL)
+            s.expectEqual(lines.count, 7, "every line still decodes; none lost")
+            s.expect(lines.filter { $0.source == .them }.allSatisfy {
+                $0.attribution?.source == "voice" && $0.attribution?.displayName == nil && ($0.attribution?.confidence ?? 0) > 0
+            }, "them lines are voice-only: source voice, a confidence, no displayName")
+            s.expect(lines.filter { $0.source == .you }.allSatisfy { $0.attribution == nil }, "you lines are never labelled")
+            let md = try mdLines(mdURL)
+            s.expect(md.contains("[00:00:02] Speaker 1 (them): line 1") && md.contains("[00:00:10] Speaker 2 (them): line 5"),
+                     "md shows the final labels")
+            s.expect(md.contains("[00:00:00] you: mine"), "md you line unchanged")
+            s.expectEqual(await session.finalizedTranscript.filter { $0.source == .them }.map { $0.attribution?.speaker },
+                          ["Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 2"],
+                          "in-memory transcript shows the final labels too")
+            s.expectEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2, "no temp file left behind")
+        }
+
+        // MARK: (d) off by default
+
+        await s.checkAsync("MeetingSession without a diarizer: output bytes match the pre-diarization format, Vision attribution shape included") { s in
+            let dir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let you = FakeTranscriptionEngine(script: [
+                TranscriptEvent(kind: .finalized, source: .you, start: 0, end: 1, text: "hello"),
+            ], emitOnStart: true)
+            let them = FakeTranscriptionEngine(script: [
+                TranscriptEvent(kind: .finalized, source: .them, start: 1, end: 2, text: "hi there"),
+                TranscriptEvent(kind: .finalized, source: .them, start: 2, end: 3.5, text: "unnamed"),
+            ], emitOnStart: false)
+            let source = FakeAudioSource(script: [
+                AudioChunk(samples: [0.1, 0.2], sampleRate: 48_000, channelCount: 1, source: .them, startTime: 1),
+            ], finishAfterScript: true)
+            let provider = FakeAttributionProvider(script: [1...2: SpeakerAttributionResult(displayName: "Alex Kim", confidence: 0.87)])
+            let session = await MainActor.run {
+                MeetingSession(
+                    audioSource: source,
+                    engineFactory: { tag, _ in tag == .you ? you : them },
+                    makeWriter: { try TranscriptWriter(meetingName: "Off", directory: dir, date: fixedDate, writeReadableRender: true) },
+                    attributionProvider: provider)
+            }
+            await session.loadTargets()
+            await session.start(target: session.availableTargets.first!)
+            s.expect(await waitUntil { await MainActor.run { !session.finalizedTranscript.isEmpty } }, "you line ingested first")
+            await session.stop()
+            guard case .saved(let url) = await session.state, let mdURL = await session.readableURL else {
+                s.expect(false, "session saved"); return
+            }
+            // Golden bytes produced by the same session on the code before diarization existed.
+            s.expectEqual(try String(contentsOf: url, encoding: .utf8), """
+                {"end":1,"schemaVersion":1,"source":"you","start":0,"text":"hello"}
+                {"attribution":{"confidence":0.87,"displayName":"Alex Kim","source":"vision"},"end":2,"schemaVersion":1,"source":"them","start":1,"text":"hi there"}
+                {"end":3.5,"schemaVersion":1,"source":"them","start":2,"text":"unnamed"}
+
+                """, "jsonl bytes unchanged")
+            s.expectEqual(try mdLines(mdURL), [
+                "[00:00:00] you: hello",
+                "[00:00:01] Alex Kim (them): hi there",
+                "[00:00:02] them: unnamed",
+            ], "md lines unchanged")
+        }
+    }
+}

@@ -12,7 +12,7 @@ import Foundation
 /// Optionally it also emits a human-readable render (`.md`) alongside the
 /// canonical file, with lines of the form `[hh:mm:ss] source: text`, or
 /// `[hh:mm:ss] <displayName> (<source>): text` when the segment carries a
-/// resolved `attribution.displayName`.
+/// resolved `attribution.displayName` (else `attribution.speaker`).
 ///
 /// ## Canonical schema decision
 /// The `.jsonl` is **uniform: one `FinalizedSegmentDTO` per line, nothing else.**
@@ -44,6 +44,8 @@ public actor TranscriptWriter {
 
     private let jsonlHandle: FileHandle
     private let readableHandle: FileHandle?
+    /// The `.md` frontmatter block, kept so ``rewrite(_:)`` can re-render it.
+    private let readableHeader: String?
     private let encoder: JSONEncoder
     private var isClosed = false
 
@@ -96,9 +98,11 @@ public actor TranscriptWriter {
             let frontmatter = context.yamlFrontmatter() + "\n"
             try handle.write(contentsOf: Data(frontmatter.utf8))
             self.readableHandle = handle
+            self.readableHeader = frontmatter
         } else {
             self.readableURL = nil
             self.readableHandle = nil
+            self.readableHeader = nil
         }
 
         let enc = JSONEncoder()
@@ -151,19 +155,7 @@ public actor TranscriptWriter {
     /// is trimmed; empty/whitespace-only segments are skipped.
     public func append(_ dto: FinalizedSegmentDTO) {
         guard !isClosed else { return }
-
-        let trimmed = dto.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        // Re-stamp with the trimmed text so disk content matches the render.
-        let normalized = FinalizedSegmentDTO(
-            schemaVersion: dto.schemaVersion,
-            start: dto.start,
-            end: dto.end,
-            source: dto.source,
-            text: trimmed,
-            attribution: dto.attribution
-        )
+        guard let normalized = Self.normalized(dto) else { return }
 
         do {
             var line = try encoder.encode(normalized)
@@ -181,6 +173,68 @@ public actor TranscriptWriter {
             segmentCount += 1
         } catch {
             lastWriteError = error
+        }
+    }
+
+    /// Re-stamps `dto` with trimmed text so disk content matches the render;
+    /// `nil` for empty/whitespace-only text, which is never persisted.
+    private static func normalized(_ dto: FinalizedSegmentDTO) -> FinalizedSegmentDTO? {
+        let trimmed = dto.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return FinalizedSegmentDTO(
+            schemaVersion: dto.schemaVersion,
+            start: dto.start,
+            end: dto.end,
+            source: dto.source,
+            text: trimmed,
+            attribution: dto.attribution
+        )
+    }
+
+    // MARK: - Final rewrite
+
+    /// Replaces the `.jsonl` (and `.md`, when rendered) with `segments`,
+    /// rendered exactly as ``append(_:)-(FinalizedSegmentDTO)`` would, and
+    /// closes the writer. Used once, at stop, to apply final speaker labels.
+    ///
+    /// Each file is replaced atomically: the content is written and flushed to
+    /// a temporary file in the same directory, then renamed over the original.
+    /// If the process dies at any point, each file is either the complete old
+    /// or the complete new version. On a thrown error the originals are left
+    /// as they were and no temporary file remains.
+    public func rewrite(_ segments: [FinalizedSegmentDTO]) throws {
+        close()
+        let lines = segments.compactMap(Self.normalized)
+        var jsonl = Data()
+        for dto in lines {
+            jsonl.append(try encoder.encode(dto))
+            jsonl.append(0x0A)
+        }
+        try Self.replaceAtomically(outputURL, with: jsonl)
+        if let readableURL, let readableHeader {
+            let md = readableHeader + lines.map { Self.readableLine(for: $0) + "\n" }.joined()
+            try Self.replaceAtomically(readableURL, with: Data(md.utf8))
+        }
+        segmentCount = lines.count
+    }
+
+    private static func replaceAtomically(_ url: URL, with data: Data) throws {
+        let temp = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: temp.path])
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: temp)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            guard rename(temp.path, url.path) == 0 else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
         }
     }
 
@@ -247,17 +301,20 @@ public actor TranscriptWriter {
     ///
     /// - With a non-empty (after trimming) `attribution.displayName`:
     ///   `[hh:mm:ss] <displayName> (<source>): text`.
-    /// - Otherwise (no attribution, or no/blank `displayName`): unchanged
+    /// - Else with a non-empty `attribution.speaker`:
+    ///   `[hh:mm:ss] <speaker> (<source>): text`.
+    /// - Otherwise (no attribution, or no/blank name and speaker): unchanged
     ///   `[hh:mm:ss] source: text`.
     ///
-    /// A blank/whitespace-only `displayName` is treated the same as `nil`
-    /// defensively; this does not mutate the stored attribution, only the
-    /// rendered string.
+    /// A blank/whitespace-only `displayName` or `speaker` is treated the same
+    /// as `nil` defensively; this does not mutate the stored attribution, only
+    /// the rendered string.
     static func readableLine(for dto: FinalizedSegmentDTO) -> String {
         let stamp = timestamp(from: dto.start)
-        if let name = dto.attribution?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !name.isEmpty {
-            return "[\(stamp)] \(name) (\(dto.source.rawValue)): \(dto.text)"
+        for label in [dto.attribution?.displayName, dto.attribution?.speaker] {
+            if let name = label?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return "[\(stamp)] \(name) (\(dto.source.rawValue)): \(dto.text)"
+            }
         }
         return "[\(stamp)] \(dto.source.rawValue): \(dto.text)"
     }
