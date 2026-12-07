@@ -490,7 +490,7 @@ final class AppModel {
                bundleID: target.id,
                folder: outputURL.deletingPathExtension(),
                sessionTime: { HostClock.now() - slideClockOrigin },
-               onDiagnostic: { print("[alembic] Slides: \($0)") }) {
+               onDiagnostic: { print("[alembic] \($0)") }) {
             let watchedSession = session
             await recorder.start()
             slideRecorder = recorder
