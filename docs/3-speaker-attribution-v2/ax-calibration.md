@@ -31,8 +31,14 @@ swift run AlembicCheck ax-watch <bundle-prefix> [--window-title <substring>] [--
   tree. `--window-title` and `--max-visits` are the ways to keep walks short.
 - Writes to a gitignored `app/Alembic/.ax-watch-scratch/<timestamp>/`:
   - `baseline.txt`: the first full snapshot.
-  - `changes.txt`: timestamped attribute changes between snapshots.
-  - `summary.txt`: nodes ranked by how often their attributes changed.
+  - `changes.txt`: timestamped attribute changes between snapshots, plus nodes added and removed.
+  - `summary.txt`: nodes ranked by how often their attributes changed, then a second section
+    ranking parent paths by nodes added/removed (an indicator may appear and disappear instead of
+    flipping an attribute).
+- Exits with an error, writing nothing, when no window of the matched app(s) is walked on the
+  first snapshot (for example a `--window-title` that matches no window).
+- Matches apps by raw bundle-ID prefix: `com.google.Chrome` includes its helper processes (which
+  expose no AX windows), and `com.microsoft.teams` also matches `com.microsoft.teams2`.
 - The **terminal** running it needs Accessibility permission
   (System Settings › Privacy & Security › Accessibility).
 
@@ -45,14 +51,18 @@ swift run AlembicCheck ax-watch <bundle-prefix> [--window-title <substring>] [--
 
 Alembic's `MeetingAppCatalog` does not currently detect Teams in a browser (its Teams entry
 matches only the desktop app's bundle IDs, and its browser entry requires a "Meet –" window
-title), so the browser-Teams row matters only if the owner joins Teams calls that way (open
+title), so the browser-Teams row matters only if Teams calls are joined in a browser (open
 question).
 
 ## Procedure (per app)
 
 1. Join a call with **2+ remote people** if possible (1 remote person is the minimum). Use the
    app's default layout first.
-2. Start `ax-watch` with `--seconds 60` to `--seconds 120`.
+2. Start `ax-watch` with `--seconds 60` to `--seconds 120`. Keep the meeting tab/window frontmost
+   for the whole run: `--window-title` is re-checked on every snapshot and a browser window's title
+   is its active tab's, so switching tabs shows up as the whole page removed and re-added. Do not
+   start another Accessibility-based tool during a run; `ax-watch` turns `AXManualAccessibility`
+   back off on exit for apps where it turned it on.
 3. Ask people to take turns: each speaks for a few seconds, with clear pauses between turns. Note
    roughly when each turn starts (wall clock) so it can be matched to `changes.txt` timestamps.
 4. For a browser app, first check that `baseline.txt` contains `AXWebArea` nodes; count them
@@ -64,9 +74,9 @@ question).
 5. If time allows, repeat once each with: the speaking participant off-screen (more people than
    tiles), a different layout (speaker vs gallery), and a screen share active. Use
    `--attr <AXAttributeName>` to watch a specific attribute found in step 4.
-6. Record the findings below (names and text excluded), then delete the scratch folder:
-   `rm -rf app/Alembic/.ax-watch-scratch/` and confirm with `git status --ignored --short` from the
-   repo root.
+6. Record the findings below (names and text excluded), then delete the scratch folder. From
+   `app/Alembic` (where the procedure runs): `rm -rf .ax-watch-scratch/`; then confirm with
+   `git status --ignored --short` from the repo root.
 
 **Exit criterion per app:** a stable speaking indicator was found (→ AX path in `SpeakerAXCatalog`),
 or it was not (→ voice-only fallback for that app).
@@ -134,7 +144,7 @@ or it was not (→ voice-only fallback for that app).
 
 ### Microsoft Teams in a browser (`com.microsoft.edgemac` or `com.google.Chrome`)
 
-Only if the owner joins Teams calls in a browser (open question; not detected by Alembic today).
+Only if Teams calls are joined in a browser (open question; not detected by Alembic today).
 
 * **Date:**
 * **macOS version / build:**

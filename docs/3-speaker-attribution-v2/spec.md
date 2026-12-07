@@ -25,7 +25,7 @@ AX watcher per app ──► ActiveSpeakerTimeline (name intervals) ────
 
 | Component | Where (planned) | What it does |
 |---|---|---|
-| **AX speaker watcher** | `AlembicKit/Platform/macOS/AXActiveSpeakerWatcher.swift` (new) | Reads the meeting app's AX tree a few times a second, or uses `AXObserver` notifications where the app emits them. Records "name X marked as speaking" intervals into the existing `ActiveSpeakerTimeline` (`AlembicKit/ActiveSpeakerTimeline.swift:122` `record`, `:199` `resolve`), reused as is. Electron apps need `AXManualAccessibility` set on the app element for web content to appear in the tree; Chrome rejected it in testing and exposed web content without it; Phase 1 discovery confirms per app. |
+| **AX speaker watcher** | `AlembicKit/Platform/macOS/AXActiveSpeakerWatcher.swift` (new) | Reads the meeting app's AX tree a few times a second, or uses `AXObserver` notifications where the app emits them. Records "name X marked as speaking" intervals into the existing `ActiveSpeakerTimeline` (`AlembicKit/ActiveSpeakerTimeline.swift:122` `record`, `:199` `resolve`). Its default `retentionWindow` is 600 s (`AlembicKit/ActiveSpeakerTimeline.swift:80`), which conflicts with re-resolving the whole call at stop: AX intervals and per-segment voice embeddings must be retained for the whole call for the stop-time pass (a longer retention configuration or a separate store; decided in Phase 2/3). Electron apps need `AXManualAccessibility` set on the app element for web content to appear in the tree; Chrome rejected it in testing and exposed web content without it; Phase 1 discovery confirms per app. |
 | **`SpeakerAXCatalog`** | `AlembicKit/` (new, Foundation-only data) | Per-app indicator/name paths kept as **data**, mirroring `MeetingChatMarkers.teamsDefaults` (`AlembicKit/Platform/macOS/TeamsChatPoster.swift:57-93`). An app update means a data change, not a code change. Entries come only from [ax-calibration.md](ax-calibration.md) results. |
 | **`SpeakerDiarizer`** | `AlembicKit/Platform/macOS/` (new, CoreML) | Speaker embeddings over a **rolling in-memory buffer** of `them` audio (about 60 s). Assigns a voice cluster to each segment live; re-clusters globally at stop. No audio written to disk. Models bundled in the app; **no runtime download**. |
 | **`SpeakerResolver`** | `AlembicKit/` (new, pure, Foundation-only) | Names each voice cluster by majority vote of the AX names overlapping its segments, then gives each segment its cluster's name. One voice keeps one name, which removes in-sentence flicker. Tested in `AlembicCheck` with fabricated intervals. |
@@ -38,9 +38,11 @@ not needed for attribution.
 ## Fallback order (per `them` segment)
 
 1. AX name that agrees with the segment's voice-cluster vote → `source: "ax+voice"`.
-2. The cluster's voted name (AX was silent for this segment) → `"ax+voice"`.
-3. Raw AX name for the segment, no usable cluster (e.g. before diarization lands) → `"ax"`.
-4. No name: cluster label `Speaker N` only → `"voice"`, no `displayName`.
+2. Disagreement: when the segment's raw AX name differs from its voice cluster's voted name, the
+   cluster's name wins → `"ax+voice"`.
+3. The cluster's voted name (AX was silent for this segment) → `"ax+voice"`.
+4. Raw AX name for the segment, no usable cluster (e.g. before diarization lands) → `"ax"`.
+5. No name: cluster label `Speaker N` only → `"voice"`, no `displayName`.
 
 `you` lines are never attributed (unchanged; Phase 6 is the optional exception).
 
@@ -52,7 +54,7 @@ Extends `TranscriptAttribution` (`AlembicKit/TranscriptEvent.swift:34-55`), whic
 | Field | Rule |
 |---|---|
 | `attribution.source` | `"ax"` \| `"ax+voice"` \| `"voice"` (existing `"vision"` stays decodable) |
-| `attribution.speaker` | **New.** Always present on `them` lines once the feature is on; `"Speaker N"`, stable for the whole call. |
+| `attribution.speaker` | **New.** `"Speaker N"`, stable for the whole call. Phase 2 (AX only, no voice clusters): one `Speaker N` per distinct display name, numbered by first appearance; a `them` line with no AX signal gets no `attribution` object. From Phase 3 on: present on every `them` line once the feature is on. |
 | `attribution.displayName` | Only when a real name is resolved; omitted otherwise. |
 | `attribution.confidence` | Optional, `[0, 1]`, as today. |
 
@@ -77,8 +79,8 @@ Code that must change for this (Phase 2/3), noted so the design matches the code
 
 - Live labels are best-effort. When the call stops: re-cluster globally, re-run the resolver,
   and **atomically rewrite** the `.jsonl` and `.md` (write a temp file, then rename).
-- The owner's downstream notes pipeline (outside this repo) reads finished transcripts some
-  minutes after the files stop changing, so it sees only final labels.
+- A downstream consumer that reads finished transcripts some minutes after the files stop
+  changing sees only final labels.
 - If Alembic crashes mid-call, the live (already flushed) labels stay; the file is still valid.
 
 ## Constraints
@@ -102,8 +104,8 @@ Code that must change for this (Phase 2/3), noted so the design matches the code
 | 2 | `feat(attribution)` | `SpeakerAXCatalog` for confirmed apps, `AXActiveSpeakerWatcher`, `SpeakerResolver` (AX-only), schema fields, setting `alembic.speakers.enabled` (default on only after Phase 4) | Resolver checks green |
 | 3 | `feat(diarization)` | Library spike, `SpeakerDiarizer`, cluster voting, stop-time rewrite, `swift run AlembicCheck diarize <audio-file>` | CI clip of 2–3 macOS `say` voices, built at test time, yields the right speaker count |
 | 4 | validation | Real calls (below) | Pass bar met; gates default-on and release |
-| 5 | downstream consumer | Update the notes pipeline's instructions for the new fields (outside this repo): names now come from the app's indicator; `Speaker N` = consistent unnamed voice | Instructions updated |
-| 6 | optional | Diarize the mic too: the owner's voice is the dominant cluster; others become `Room speaker N` on `you` lines | Owner decides timing |
+| 5 | downstream consumers | Document the new fields for anything that reads the transcripts: names now come from the app's indicator; `Speaker N` = consistent unnamed voice | Fields documented |
+| 6 | optional | Diarize the mic too: the local user's voice is the dominant cluster; others become `Room speaker N` on `you` lines | Owner decides timing |
 | Later | `refactor` | Remove the frozen OCR path (`VisionSpeakerAttributor`, `SpeakerLabelCatalog`, `.audioPlusAttribution` video) once the screenshots work has settled ScreenCaptureKit use | — |
 
 ## Validation plan
@@ -113,14 +115,14 @@ Code that must change for this (Phase 2/3), noted so the design matches the code
 2. **Discovery (Phase 1):** one `ax-watch` call per app finds the speaking indicator, or records
    that there is none ([ax-calibration.md](ax-calibration.md)).
 3. **Real calls (Phase 4):** at least 6 calls with the feature on: Meet, Zoom and Teams, each as a
-   1-on-1 and with 3+ people; one with a second person in the owner's room.
+   1-on-1 and with 3+ people; one with a second person in the room.
    - **Reference:** Granola speaker tags on during the same call give per-line names to compare
      against; disagreements are settled by the owner from content.
    - `swift run AlembicCheck speakers-report <jsonl>` (new) prints **counts only**: share of `them`
      lines named, share `Speaker N` only, distinct speakers vs actual remote speakers, and name
      changes inside one voice's run.
    - A notification banner still appears during each call.
-   - After each call, let the downstream notes pipeline pick up the transcript and check the result.
+   - After each call, check the result in whatever consumes the transcript.
 4. **Proposed pass bar** (to be confirmed after Phase 1):
    - Apps with a confirmed indicator: ≥ 90% of `them` lines named, ≤ 2% named wrongly vs reference.
    - Every app: no two people merged into one speaker; 1-on-1s yield exactly 1 remote speaker.

@@ -9,19 +9,19 @@ All file:line references are to commit `50037b5` under `app/Alembic/Sources/`.
 ## 1. Why the Teams OCR attribution does not work in practice
 
 **Basis.** This diagnosis comes from reading the code and the installed app's settings on the
-owner's Mac on 2026-12-07. It is not from a real-call log: no Alembic transcripts existed on disk
+machine examined on 2026-12-07. It is not from a real-call log: no Alembic transcripts existed on disk
 (the `~/Documents/Alembic/` transcript folder existed and was empty).
 
 | # | Finding | Evidence |
 |---|---|---|
-| 1 | **Off by default, and off on the owner's Mac.** v0.1.0 never attempted attribution there. | `@AppStorage("alembic.attribution.enabled") … = false` (`Alembic/SettingsView.swift:23`); read with `UserDefaults.bool` (`Alembic/AppModel.swift:350`), so unset = off. `defaults read com.alembic.app alembic.attribution.enabled` → "does not exist". |
+| 1 | **Off by default, and off on the machine examined.** v0.1.0 never attempted attribution there. | `@AppStorage("alembic.attribution.enabled") … = false` (`Alembic/SettingsView.swift:23`); read with `UserDefaults.bool` (`Alembic/AppModel.swift:350`), so unset = off. `defaults read com.alembic.app alembic.attribution.enabled` → "does not exist". |
 | 2 | **Layout gates almost never match.** | See table below. |
 | 3 | **When gated in, coverage is partial.** | See "Partial coverage" below. |
-| 4 | **It needs a ScreenCaptureKit stream**, which makes macOS treat the screen as shared and silences notifications for the whole meeting. | `videoConfig.minimumFrameInterval` on an `SCStream` (`AlembicKit/Platform/macOS/ScreenCaptureKitSource.swift:645`); README "Why a process tap, not ScreenCaptureKit, for audio". |
-| 5 | **Calibrated to one Teams build** (26149.1804.4788.5681, macOS 26.5.1, 2026-08-18): exact outline colors (`#797EE5`, `#8288FC`, `#898FFE`, `#8086EA`) at `colorTolerance: 0.09` and pixel geometry. | `AlembicKit/SpeakerLabelCatalog.swift:333-335`, `:373-375`, `:390-394`; `docs/2-speaker-attribution/calibration-record.md:67`. |
+| 4 | **It needs a ScreenCaptureKit stream**, which makes macOS treat the screen as shared and silences notifications for the whole meeting (when System Settings › Notifications › "Allow notifications when mirroring or sharing the display" is off). | `videoConfig.minimumFrameInterval` on an `SCStream` (`AlembicKit/Platform/macOS/ScreenCaptureKitSource.swift:645`); README "Why a process tap, not ScreenCaptureKit, for audio". |
+| 5 | **Calibrated to one Teams build** (26149.1804.4788.5681, macOS 26.5.1, 2026-08-18): exact outline colors (`#797EE5`, `#8288FC`, `#898FFE`, `#8086EA`) at `colorTolerance: 0.09` and pixel geometry. | `AlembicKit/SpeakerLabelCatalog.swift:333-335`, `:390-394`, `:447`, `:456`; `docs/2-speaker-attribution/calibration-record.md:67`. |
 | 6 | **Teams only.** | `entries: [AppEntry] = [teamsDefaults]` (`AlembicKit/SpeakerLabelCatalog.swift:469`). |
 
-### Layout gates (`teamsDefaults`, `AlembicKit/SpeakerLabelCatalog.swift:381-466`)
+### Layout gates (`teamsDefaults`, `AlembicKit/SpeakerLabelCatalog.swift:381-465`)
 
 | Candidate | Gate | Code |
 |---|---|---|
@@ -29,10 +29,15 @@ owner's Mac on 2026-12-07. It is not from a real-call log: no Alembic transcript
 | Three-person (2 tiles) | Frame exactly **2400×926** px and aspect 2.57–2.61 | `:351-352`, `:302` |
 | Seven-person 4-over-3 Gallery (7 tiles) | Frame exactly **2400×926** px and aspect 2.57–2.61 | `:311-312`, `:302` |
 
-`TileCandidate.appliesToFrame` rejects any frame whose size or title does not match
-(`AlembicKit/SpeakerLabelCatalog.swift:180-198`). So scheduled two-person meetings (no `":: 1 on 1"`
-in the title), any other participant count, a resized window, a side panel (chat, roster), or a
-screen share all fail closed, silently: the line is written as plain `them`.
+`TileCandidate.appliesToFrame` rejects any frame whose size, aspect or title does not match
+(`AlembicKit/SpeakerLabelCatalog.swift:180-198`), and a tile is named only where its marker color
+matches. Those are the runtime gates; the participant count is evidence metadata, not a runtime
+check (`supportedRemoteParticipantCounts` doc comment, `AlembicKit/SpeakerLabelCatalog.swift:213-214`).
+So configurations that do not match a calibrated frame signature (scheduled two-person meetings
+with no `":: 1 on 1"` in the title, a resized window, a side panel such as chat or roster, a screen
+share that changes the frame) get no name, silently: the line is written as plain `them`. A
+different layout (for example another participant count) that happens to render at a calibrated
+frame size is not rejected; it is unvalidated.
 
 ### Partial coverage when it does run
 
@@ -52,14 +57,18 @@ screen share all fail closed, silently: the line is written as plain `them`.
 
 No code path was found that would systematically attach a wrong name: two resolving outlined tiles
 are treated as ambiguity and recorded as `.noSignal` (`VisionSpeakerAttributor.swift:734-740`), and
-every gate fails closed. What users see is `them` everywhere.
+every gate fails closed. Unvalidated layouts that render at a calibrated frame size were not
+tested, so "no systematic wrong-name path was found" is a code-reading result, not a measurement.
+What users see is `them` everywhere.
 
 ### 2-minute confirmation on a live Teams call
 
 1. During a normal Teams call, run from `app/Alembic`:
    `swift run AlembicCheck frame-dump com.microsoft.teams2 --list-windows`
-   (new Teams is `com.microsoft.teams2`; the prefix match is dot-delimited, so `com.microsoft.teams`
-   does not find it: `AlembicKit/Platform/macOS/DiagnosticVideoCapture.swift:121`).
+   (new Teams is `com.microsoft.teams2`; `frame-dump`'s prefix match is dot-delimited, so
+   `com.microsoft.teams` does not find it: `AlembicKit/Platform/macOS/DiagnosticVideoCapture.swift:121`.
+   `ax-dump` and `ax-watch` match by raw prefix instead, so there `com.microsoft.teams` also matches
+   `com.microsoft.teams2`).
 2. Compare the title to the 1-on-1 gate (`":: 1 on 1"`).
 3. `--list-windows` prints only window ID and title, not size. For the size, run
    `swift run AlembicCheck frame-dump com.microsoft.teams2 --window-id <id> --frames 1` and read the
@@ -84,11 +93,11 @@ and [Transcription](https://docs.granola.ai/help-center/taking-notes/transcripti
 | Timing | Tags apply only during live transcription; older transcripts are not re-tagged. |
 | Without tags | Transcript shows "Me" (microphone) and "Them" (system audio). |
 
-### Owner's own evidence (sanitized: numbers only)
+### Evidence from saved Granola transcripts (numbers only)
 
-From the owner's saved Granola transcripts:
+From saved Granola transcripts:
 
-- A recent group call carries **five distinct named remote speakers**, including **one display
+- A recent multi-party call carries **five distinct named remote speakers**, including **one display
   name that is not on the calendar invite**: names come from the meeting app, not the calendar.
 - That call's **1,180 transcript lines contain 713 speaker changes**, and single sentences are split
   across two speakers: Granola's assignment of speech to speakers is rough at turn boundaries.
@@ -123,8 +132,10 @@ trusted. The live `ax-watch` discovery ([ax-calibration.md](ax-calibration.md)) 
 
 **AX active-speaker first, voice diarization second, Vision OCR frozen (off, not extended).**
 
-- AX gives real names on all three target apps, as Granola proves, with no ScreenCaptureKit stream,
-  so notifications keep working.
+- Granola ships names read from the app's interface on all three target apps (with its Chrome
+  extension as an alternative for Meet), with no ScreenCaptureKit stream, so notifications keep
+  working. Whether Alembic can read the same indicator through AX on each app is the hypothesis
+  Phase 1 tests.
 - It reuses the Accessibility permission and the "markers as data" pattern of `TeamsChatPoster`.
 - Diarization fixes what AX lacks: sentence-level flicker, people sharing one room mic, and a
   consistent `Speaker N` when no indicator is readable.
