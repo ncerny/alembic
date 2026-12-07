@@ -18,7 +18,7 @@ historical reference but **not actively maintained**.
 cd app/Alembic
 
 bash build.sh --make-cert   # ONE TIME: create a stable self-signed cert (keeps TCC grants across rebuilds)
-bash build.sh               # clean release build → assemble → sign → verify
+bash build.sh               # fetch models → clean release build → assemble → sign → verify (first run needs network)
 bash build.sh --run         # same, then open the built Alembic.app
 bash build.sh --reset-tcc   # clear Alembic's permission grants (useful after switching signing identity)
 bash build.sh --help        # usage
@@ -52,9 +52,11 @@ Single SwiftPM package at `app/Alembic/Package.swift`, four targets:
 - **`Sources/Alembic/AppModel.swift`** — `@Observable @MainActor` composition root. `makeSession(meetingName:localeBox:vocabularyBox:)` is the only place that wires `MeetingSession` to `ScreenCaptureKitSource` and `SpeechAnalyzerEngine`. Contains `LocaleBox` and `VocabularyBox` (NSLock-guarded thread-safe containers). `settingsWindowID` and `liveWindowID` are the canonical scene IDs.
 - **`Sources/Alembic/AlembicMenu.swift`** — Menu-bar pull-down. Opens the live transcript and settings windows.
 - **`Sources/Alembic/LiveTranscriptView.swift`** — Real-time caption display + input meters + controls.
-- **`Sources/Alembic/SettingsView.swift`** — Vocabulary hint settings (inline terms, file path, folder path). Uses `@AppStorage` and `NSOpenPanel`.
+- **`Sources/Alembic/SettingsView.swift`** — Vocabulary hint settings (inline terms, file path, folder path), plus the automation, disclosure and speaker-label toggles. Uses `@AppStorage` and `NSOpenPanel`.
 - **`Sources/AlembicKit/MeetingSession.swift`** — Session orchestrator and state machine. Merges "you"/"them" audio sources onto a single session-clock timeline.
-- **`Sources/AlembicKit/TranscriptWriter.swift`** — Crash-safe JSONL writer. Flushes after every finalized segment.
+- **`Sources/AlembicKit/TranscriptWriter.swift`** — Crash-safe JSONL writer. Flushes after every finalized segment; `rewrite` replaces both files atomically with the final speaker labels at stop.
+- **`Sources/AlembicKit/SpeakerDiarizer.swift`** / **`SpeakerClustering.swift`** / **`RollingAudioBuffer.swift`** — Opt-in voice diarization (`alembic.diarization.enabled`, default off): rolling in-memory `them` audio, one embedding per finalized `them` segment, live `Speaker N` labels, global re-cluster at stop.
+- **`Sources/AlembicKit/Platform/macOS/CoreMLSpeakerEmbedder.swift`** — Core ML speaker embedder; loads `FBank.mlmodelc` + `Embedding.mlmodelc` from the app bundle's `Contents/Resources` only. `fetch-models.sh` downloads them at build time (pinned revision, checked against `models.sha256`, into gitignored `Models/`); `build.sh` copies them into the bundle.
 - **`Sources/AlembicKit/VocabularyStore.swift`** — Loads vocabulary hints from three sources (inline > file > folder), deduplicates, enforces ~500-term Apple limit, and expands "Last, First" names to natural order. `recommendedMaxTerms = 500`.
 - **`Sources/AlembicKit/Platform/macOS/SpeechAnalyzerEngine.swift`** — macOS 26 `SpeechTranscriber` + `SpeechAnalyzer` actor. Accepts `contextualStrings: [String]` at init; calls `analyzer.setContext(_:)` before starting analysis.
 - **`Sources/AlembicKit/Platform/macOS/ScreenCaptureKitSource.swift`** — The macOS `AudioSource`: starts `ProcessTapCapture` ("them") + the `AVAudioEngine` mic ("you"). Uses ScreenCaptureKit only for target enumeration and the opt-in attribution video stream.
@@ -114,7 +116,7 @@ Each JSONL line is a `FinalizedSegmentDTO`: `schemaVersion`, `start`, `end`,
 
 ## CI & releases
 
-- `.github/workflows/ci.yml` — PRs and pushes to `main` on `macos-26`: `swift run AlembicCheck`, privacy grep, `bash build.sh`.
+- `.github/workflows/ci.yml` — PRs and pushes to `main` on `macos-26`: `swift run AlembicCheck`, privacy grep, `bash fetch-models.sh`, a three-`say`-voice `AlembicCheck diarize --expect-speakers 3` run, `bash build.sh`.
 - `.github/workflows/release.yml` — release-please (Conventional Commits drive semver: `fix` → patch, `feat` → minor, breaking → minor pre-1.0), running as a GitHub App (`RELEASE_APP_CLIENT_ID` var, `RELEASE_APP_PRIVATE_KEY` secret). Release PRs are auto-approved (GITHUB_TOKEN) and auto-merged (App token) once CI passes, so merging a `feat`/`fix` ships a release. Merging tags `vX.Y.Z`; the build job signs with "Alembic Self-Signed" from the `ALEMBIC_SIGNING_P12_*` secrets and attaches `Alembic-X.Y.Z-macos-arm64.zip` + `.sha256`.
 - `main` ruleset: PR + passing `Build and check` required (0 approvals — sole maintainer; admin bypass).
 - Don't hand-edit the version: release-please updates `.release-please-manifest.json`, `CHANGELOG.md`, and `Info.plist` (`x-release-please-version` marker). Actions are pinned by commit SHA.
@@ -137,5 +139,7 @@ grep -rniE 'URLSession|URLRequest|NWConnection|Network\.|Socket|https?://|WebSoc
 ```
 
 The only network activity is a one-time Apple speech model-asset download
-(`SpeechAssetManager`). No audio or transcript text is transmitted.
+(`SpeechAssetManager`). No audio or transcript text is transmitted. The
+diarization models are downloaded by `fetch-models.sh` at build time, never by
+the app.
 
