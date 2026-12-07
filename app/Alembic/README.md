@@ -400,7 +400,7 @@ gate recording:
 | **Microphone** | Capture your own voice ("you"). | `NSMicrophoneUsageDescription` |
 | **Speech Recognition** | On-device transcription. | `NSSpeechRecognitionUsageDescription` |
 | **System Audio Recording** | Capture the meeting app's audio ("them") with a Core Audio process tap. Listed under *Screen & System Audio Recording › System Audio Recording Only*. Requested explicitly the first time a recording starts. | `NSAudioCaptureUsageDescription` |
-| **Screen Recording** | Enumerate capture targets and read meeting-window titles (detection, file naming); attribution video when enabled. | granted at runtime via TCC (no usage string) |
+| **Screen Recording** | Enumerate capture targets and read meeting-window titles (detection, file naming); attribution video when enabled; one-shot window screenshots for shared-screen slides. | granted at runtime via TCC (no usage string) |
 
 > **Why a process tap, not ScreenCaptureKit, for audio.** Any active
 > ScreenCaptureKit stream makes macOS treat the screen as *shared*. With

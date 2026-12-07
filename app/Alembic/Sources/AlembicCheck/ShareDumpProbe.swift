@@ -45,7 +45,7 @@ enum ShareDumpProbe {
         }
         print("share-dump: \(app.bundleIdentifier ?? prefix) pid \(app.processIdentifier); written to \(destination)")
         if !snapshot.complete {
-            print("share-dump: the walk stopped early or hit the depth limit and the snapshot is partial; re-run with a higher --max-nodes than \(maxNodes)")
+            print("share-dump: the snapshot is partial (node cap \(maxNodes), time budget, depth limit, or a failed read); a higher --max-nodes helps only with the node cap")
         }
         print("⚠️  Sensitive data warning: this file may contain real meeting participant names and on-screen text — do not commit or share it.")
     }
