@@ -16,6 +16,21 @@ private struct AngleEmbedder: SpeakerEmbedder {
     }
 }
 
+/// Fake embedder whose first call outlasts any short query timeout (and gives
+/// up when cancelled); later calls answer at once.
+private final class FirstCallSlowEmbedder: SpeakerEmbedder, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+
+    func embedding(for samples: [Float], sampleRate: Double) async -> [Float]? {
+        let first: Bool = lock.withLock { calls += 1; return calls == 1 }
+        if first {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return nil }
+        }
+        return [1, 0]
+    }
+}
+
 /// Emits each scripted finalized event once it has been fed audio through the
 /// event's end, like a recognizer finalizing a phrase after hearing it.
 private actor AudioDrivenEngine: TranscriptionEngine {
@@ -241,6 +256,41 @@ extension AlembicCheck {
                           ["Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 1", "Speaker 2"],
                           "in-memory transcript shows the final labels too")
             s.expectEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2, "no temp file left behind")
+        }
+
+        await s.checkAsync("MeetingSession + SpeakerDiarizer: a slow embedding warns that speaker labels stopped; later them lines are written unlabelled, in order, and the recording saves") { s in
+            let dir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let chunks = (0..<6).map { i in
+                AudioChunk(samples: [Float](repeating: 0.1, count: 100), sampleRate: 100, channelCount: 1,
+                           source: .them, startTime: Double(i))
+            }
+            let them = AudioDrivenEngine(script: (0..<3).map {
+                TranscriptEvent(kind: .finalized, source: .them, start: Double($0 * 2), end: Double($0 * 2 + 2), text: "line \($0)")
+            })
+            let you = FakeTranscriptionEngine(script: [], emitOnStart: true)
+            let source = FakeAudioSource(script: chunks, finishAfterScript: false)
+            let session = await MainActor.run {
+                MeetingSession(
+                    audioSource: source,
+                    engineFactory: { tag, _ in tag == .you ? you as any TranscriptionEngine : them },
+                    makeWriter: { try TranscriptWriter(meetingName: "SlowEmbed", directory: dir, date: fixedDate, writeReadableRender: true) },
+                    attributionQueryTimeout: .milliseconds(50),
+                    diarizer: SpeakerDiarizer(embedder: FirstCallSlowEmbedder()))
+            }
+            await session.loadTargets()
+            await session.start(target: session.availableTargets.first!)
+            guard let jsonlURL = await session.outputURL else { s.expect(false, "session opened the transcript"); return }
+            s.expect(await waitUntil { ((try? decodeLines(jsonlURL).count) ?? 0) == 3 }, "all three them lines written live")
+            s.expectEqual(await session.lastWarning,
+                          "Speaker labels stopped for the rest of this recording (labelling a segment took too long).",
+                          "the timeout is surfaced as a warning")
+
+            await session.stop()
+            guard case .saved = await session.state else { s.expect(false, "session saved"); return }
+            let lines = try decodeLines(jsonlURL)
+            s.expectEqual(lines.map(\.text), ["line 0", "line 1", "line 2"], "every them line written, in order")
+            s.expect(lines.allSatisfy { $0.attribution == nil }, "no line is labelled once labelling stopped")
         }
 
         // MARK: (f) CoreML embedder input preparation (no model files needed)

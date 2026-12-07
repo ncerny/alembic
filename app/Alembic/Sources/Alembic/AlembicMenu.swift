@@ -18,6 +18,10 @@ struct AlembicMenu: View {
             Text(warning)
         }
 
+        if let diagnostic = model.attributionDiagnostic {
+            Text(diagnostic)
+        }
+
         Divider()
 
         permissionsSection

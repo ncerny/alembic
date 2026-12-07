@@ -21,6 +21,7 @@ struct SettingsView: View {
     @AppStorage(DisclosurePolicy.DefaultsKey.teamsOnly) private var discloseTeamsOnly = true
     @AppStorage(DisclosurePolicy.DefaultsKey.message) private var discloseMessage = DisclosurePolicy.defaultMessage
     @AppStorage("alembic.attribution.enabled") private var attributionEnabled = false
+    @AppStorage("alembic.diarization.enabled") private var diarizationEnabled = false
     @State private var accessibilityTrusted = false
 
     init(model: AppModel) {
@@ -150,10 +151,21 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("Label far-end speakers by voice as Speaker 1, Speaker 2 (on-device)", isOn: $diarizationEnabled)
+                        .disabled(!Self.voiceModelsBundled)
+
+                    Text(diarizationFootnote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     Toggle("Attempt to name far-end speakers (Microsoft Teams, on-device)", isOn: $attributionEnabled)
                         .disabled(!attributionAvailable)
 
                     Text(attributionFootnote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Text("Not used while voice labels are on.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } header: {
@@ -291,6 +303,20 @@ struct SettingsView: View {
     }
 
     // MARK: - Speaker attribution
+
+    /// `true` when this build carries the speaker models in its bundle
+    /// (`build.sh` copies them in; a `swift run` build has none).
+    private static let voiceModelsBundled = CoreMLSpeakerEmbedder.bundledModelDirectory() != nil
+
+    /// Footnote under the voice-labels toggle.
+    private var diarizationFootnote: String {
+        let common = "Works with any meeting app. Nothing is sent off this Mac. Labels are finalized " +
+            "when the recording stops and may differ from the live ones."
+        guard Self.voiceModelsBundled else {
+            return "Not available: this build does not include the speaker models. " + common
+        }
+        return common
+    }
 
     /// `true` once at least one `SpeakerLabelCatalog` entry has
     /// `markersValidated == true` — as of the 2026-08-18 live calibration

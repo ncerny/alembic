@@ -41,20 +41,18 @@ enum Presentation {
         }
     }
 
-    /// Attributed speaker label for `event`, falling back to
-    /// `label(for: event.source)` — i.e. "You"/"Them" — whenever the event
-    /// isn't a `.them` event, carries no attribution, or its `displayName` is
-    /// empty (the normalizer should never produce this, but this presentation
-    /// helper degrades safely regardless). Used by `finalizedRow(_:)`
-    /// (UR-5); `volatileRow(_:)` is untouched since volatile events are never
-    /// attributed (SR-15).
+    /// Attributed speaker label for `event`: its `displayName` when present
+    /// and non-empty, else its voice `speaker` label ("Speaker 2"), else
+    /// `label(for: event.source)` — i.e. "You"/"Them". Only `.them` events
+    /// are ever labelled. Used by `finalizedRow(_:)` (UR-5); `volatileRow(_:)`
+    /// is untouched since volatile events are never attributed (SR-15).
     static func speakerLabel(for event: TranscriptEvent) -> String {
-        guard event.source == .them,
-              let name = event.attribution?.displayName,
-              !name.isEmpty else {
+        guard event.source == .them, let attribution = event.attribution else {
             return label(for: event.source)
         }
-        return name
+        if let name = attribution.displayName, !name.isEmpty { return name }
+        if let speaker = attribution.speaker, !speaker.isEmpty { return speaker }
+        return label(for: event.source)
     }
 }
 

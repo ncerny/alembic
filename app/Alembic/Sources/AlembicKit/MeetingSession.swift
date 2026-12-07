@@ -525,6 +525,10 @@ public final class MeetingSession {
             // issuing another query — bounding the number of abandoned
             // provider tasks a single session can ever accumulate to at most
             // one.
+            if !attributionDisabledAfterTimeout, diarizer != nil {
+                // Voice labels are user-visible; say once that they stopped.
+                lastWarning = "Speaker labels stopped for the rest of this recording (labelling a segment took too long)."
+            }
             attributionDisabledAfterTimeout = true
             return event
         case .resolved(let value):

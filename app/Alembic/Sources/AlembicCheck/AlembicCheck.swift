@@ -1627,6 +1627,7 @@ struct AlembicCheck {
                 let persisted = try decodeLines(url)
                 s.expectEqual(persisted.count, 3, "\(testCase.name): all segments persisted (nothing dropped)")
                 s.expect(persisted.allSatisfy { $0.attribution == nil }, "\(testCase.name): no segment carries attribution")
+                s.expect(await session.lastWarning == nil, "\(testCase.name): without a diarizer the timeout raises no warning")
                 s.expectEqual(persistedBytes, baselineBytes, "\(testCase.name): raw .jsonl bytes are byte-identical to the no-provider baseline")
 
                 // Circuit-breaker assertion: two finalized .them segments
