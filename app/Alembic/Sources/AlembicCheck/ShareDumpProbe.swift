@@ -39,11 +39,14 @@ enum ShareDumpProbe {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try FileManager.default.createDirectory(
                 at: URL(fileURLWithPath: destination).deletingLastPathComponent(), withIntermediateDirectories: true)
-            try encoder.encode(snapshot).write(to: URL(fileURLWithPath: destination))
+            try encoder.encode(snapshot.root).write(to: URL(fileURLWithPath: destination))
         } catch {
             fail("could not write \(destination): \(error)")
         }
         print("share-dump: \(app.bundleIdentifier ?? prefix) pid \(app.processIdentifier); written to \(destination)")
+        if !snapshot.complete {
+            print("share-dump: the walk stopped early or hit the depth limit and the snapshot is partial; re-run with a higher --max-nodes than \(maxNodes)")
+        }
         print("⚠️  Sensitive data warning: this file may contain real meeting participant names and on-screen text — do not commit or share it.")
     }
 

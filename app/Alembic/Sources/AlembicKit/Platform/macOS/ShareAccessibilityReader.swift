@@ -11,12 +11,13 @@ public enum ShareAccessibilitySnapshot {
     ]
 
     /// The app's snapshot; its children are the app's windows. `webAccessibility`
-    /// sets `AXManualAccessibility` first so browsers expose web content. Past
-    /// `timeBudget` seconds the walk stops and returns the partial tree.
+    /// sets `AXManualAccessibility` first so browsers expose web content. At
+    /// `maxNodes` or past `timeBudget` seconds the walk stops and returns the
+    /// partial tree; `complete` is false then, and when a subtree was cut at `maxDepth`.
     public static func capture(
         pid: Int32, webAccessibility: Bool, maxNodes: Int = 4000, maxDepth: Int = 60, timeout: Float = 0.25,
         timeBudget: TimeInterval = 1.0
-    ) -> AXNodeSnapshot {
+    ) -> (root: AXNodeSnapshot, complete: Bool) {
         let deadline = ContinuousClock.now + .seconds(timeBudget)
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, timeout)
@@ -29,6 +30,7 @@ public enum ShareAccessibilitySnapshot {
         var queue: [(element: AXUIElement, index: Int, depth: Int)] =
             elements(app, kAXWindowsAttribute).map { ($0, 0, 1) }
         var head = 0
+        var cutAtDepth = false
         while head < queue.count, nodes.count < maxNodes, ContinuousClock.now < deadline {
             let (element, parent, depth) = queue[head]
             head += 1
@@ -37,15 +39,18 @@ public enum ShareAccessibilitySnapshot {
             nodes.append(node(element))
             childIndices.append([])
             childIndices[parent].append(index)
+            let children = elements(element, kAXChildrenAttribute)
             if depth < maxDepth {
-                queue += elements(element, kAXChildrenAttribute).map { ($0, index, depth + 1) }
+                queue += children.map { ($0, index, depth + 1) }
+            } else if !children.isEmpty {
+                cutAtDepth = true
             }
         }
         // Children always have larger indices than their parent, so build bottom-up.
         for index in nodes.indices.reversed() {
             nodes[index].children = childIndices[index].map { nodes[$0] }
         }
-        return nodes[0]
+        return (nodes[0], head == queue.count && !cutAtDepth)
     }
 
     private static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
@@ -86,11 +91,13 @@ public struct ShareAccessibilityReader: ShareReadingSource {
         self.entry = entry
     }
 
-    /// `.none` when Alembic is not trusted for Accessibility or the app is not running.
+    /// `.none` when Alembic is not trusted for Accessibility, the app is not
+    /// running, or the walk was cut short (a marker it missed could change the reading).
     public func read() async -> ShareReading {
         guard AccessibilityAuthorization.isTrusted(), let pid = appPID() else { return .none }
-        let root = ShareAccessibilitySnapshot.capture(pid: pid, webAccessibility: entry.needsWebAccessibility)
-        return ShareMarkerCatalog.analyze(root: root, pid: pid, entry: entry)
+        let snapshot = ShareAccessibilitySnapshot.capture(pid: pid, webAccessibility: entry.needsWebAccessibility)
+        guard snapshot.complete else { return .none }
+        return ShareMarkerCatalog.analyze(root: snapshot.root, pid: pid, entry: entry)
     }
 
     /// The regular (windowed) app whose bundle ID matches the entry, preferring `bundleID`.
