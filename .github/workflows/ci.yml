@@ -46,6 +46,37 @@ jobs:
             exit 1
           fi
 
+      # Diarization Core ML models from a pinned revision, every file checked
+      # against models.sha256. build.sh fetches them too; the next step needs
+      # them first.
+      - name: Fetch diarization models
+        run: bash fetch-models.sh
+
+      # Proves the real model tells voices apart: three built-in voices, each
+      # speaking twice in turn (A B C A B C), must come out as exactly three
+      # speakers. Fixed windows, because the runner has no speech models.
+      - name: Diarize three synthetic voices
+        run: |
+          dir="${RUNNER_TEMP}/voices"
+          mkdir -p "$dir"
+          lines=(
+            "The quarterly numbers look better than we expected, and customers noticed the faster sync after the new release."
+            "Next we should talk about hiring for the support desk and the travel budget for the spring conference."
+          )
+          files=()
+          for line in "${lines[@]}"; do
+            for voice in Samantha Daniel Fred; do
+              if ! say -v '?' | grep -q "^${voice} "; then
+                echo "::error::macOS voice ${voice} is not installed on this runner."
+                exit 1
+              fi
+              out="${dir}/${#files[@]}-${voice}.wav"
+              say -v "$voice" -o "$out" --file-format=WAVE --data-format=LEF32@48000 "$line"
+              files+=("$out")
+            done
+          done
+          swift run AlembicCheck diarize "${files[@]}" --segment-seconds 3 --expect-speakers 3
+
       # No signing identity on PR runners, so this signs ad-hoc; it proves the
       # bundle assembles and the signature verifies.
       - name: Assemble app bundle
