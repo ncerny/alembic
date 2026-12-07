@@ -14,6 +14,7 @@ import CoreGraphics
 enum Subcommand: Equatable {
     case audioWatch(seconds: Double)
     case axDump(args: [String])
+    case axWatch(args: [String])
     case frameDump(args: [String])
     /// No subcommand argument at all — run the check suite.
     case checkSuite
@@ -35,6 +36,8 @@ enum SubcommandDispatch {
             return .audioWatch(seconds: seconds)
         case "ax-dump":
             return .axDump(args: Array(arguments.dropFirst(2)))
+        case "ax-watch":
+            return .axWatch(args: Array(arguments.dropFirst(2)))
         case "frame-dump":
             return .frameDump(args: Array(arguments.dropFirst(2)))
         default:
@@ -57,6 +60,9 @@ struct AlembicCheck {
         // - `swift run AlembicCheck audio-watch [seconds]`   (AudioWatchProbe)
         // - `swift run AlembicCheck ax-dump [bundle-prefix] [--out path]
         //    [--max-visits n]`                                (AXDumpProbe)
+        // - `swift run AlembicCheck ax-watch <bundle-prefix> [--window-title
+        //    <substring>] [--seconds n] [--interval seconds] [--attr name]...
+        //    [--out dir] [--max-visits n]`                    (AXWatchProbe)
         // - `swift run AlembicCheck frame-dump [bundle-prefix] [--meeting-title
         //    <title> | --window-id <id> | --list-windows] [--out path]
         //    [--frames n] [--interval seconds] [--include-images]`
@@ -72,13 +78,15 @@ struct AlembicCheck {
             await AudioWatchProbe.run(seconds: seconds)
         case .axDump(let subArgs):
             await AXDumpProbe.run(arguments: subArgs)
+        case .axWatch(let subArgs):
+            await AXWatchProbe.run(arguments: subArgs)
         case .frameDump(let subArgs):
             await FrameDumpProbe.run(arguments: subArgs)
         case .unknown(let name):
             // An unrecognized subcommand must fail loudly, not silently run
             // the suite (running a diagnostic from a branch that predates it
             // would otherwise look like the diagnostic "passing" 700 checks).
-            print("AlembicCheck: unknown subcommand \"\(name)\" — expected audio-watch, ax-dump, or frame-dump, or no arguments for the check suite")
+            print("AlembicCheck: unknown subcommand \"\(name)\" — expected audio-watch, ax-dump, ax-watch, or frame-dump, or no arguments for the check suite")
             exit(64)  // EX_USAGE
         case .checkSuite:
             let suite = CheckSuite()
@@ -152,6 +160,9 @@ struct AlembicCheck {
         // --- 2026-08-18 live 1-on-1 marker calibration + AppModel gate audit ---
         checkTeamsOneOnOneMarkerCalibration(s)
         checkAppModelAttributionGateAudit(s)
+
+        // --- ax-watch diagnostic (speaker attribution v2 discovery) ---
+        checkAXWatchDiffAndRanking(s)
     }
 
     // MARK: - Phase 8: pure permissions / first-run UX logic (no prompts)
@@ -5348,6 +5359,11 @@ struct AlembicCheck {
                 "ax-dump still dispatches correctly alongside frame-dump"
             )
             s.expectEqual(
+                SubcommandDispatch.resolve(arguments: ["AlembicCheck", "ax-watch", "us.zoom.xos", "--seconds", "30"]),
+                .axWatch(args: ["us.zoom.xos", "--seconds", "30"]),
+                "ax-watch dispatches with its sub-arguments"
+            )
+            s.expectEqual(
                 SubcommandDispatch.resolve(arguments: ["AlembicCheck", "audio-watch", "5"]),
                 .audioWatch(seconds: 5),
                 "audio-watch still dispatches correctly alongside frame-dump"
@@ -5363,6 +5379,56 @@ struct AlembicCheck {
             default:
                 s.expect(false, "expected .unknown for a bogus subcommand name")
             }
+        }
+    }
+
+    /// `ax-watch`'s pure snapshot diff + ranking: an attribute that toggles is
+    /// reported with old/new values and ranks first; a node keeps its identity
+    /// (no change/remove/add) when a sibling is inserted before it and its
+    /// role path shifts; added and removed nodes are reported.
+    static func checkAXWatchDiffAndRanking(_ s: CheckSuite) {
+        s.check("ax-watch diff tracks nodes by identity and ranks the toggling indicator first") { s in
+            typealias W = AXWatchProbe
+            let window = W.Node(id: 1, parentID: nil, depth: 0, path: "AXWindow[0]", attributes: ["AXRole": "AXWindow"])
+            func tile(speaking: Bool) -> W.Node {
+                W.Node(id: 2, parentID: 1, depth: 1, path: "AXWindow[0]/AXGroup[0]",
+                       attributes: ["AXRole": "AXGroup", "AXDescription": speaking ? "Jane Doe, speaking" : "Jane Doe"])
+            }
+            let stable = W.Node(id: 3, parentID: 1, depth: 1, path: "AXWindow[0]/AXButton[1]",
+                                attributes: ["AXRole": "AXButton", "AXTitle": "Mute"])
+            let stableShifted = W.Node(id: 3, parentID: 1, depth: 1, path: "AXWindow[0]/AXButton[2]",
+                                       attributes: ["AXRole": "AXButton", "AXTitle": "Mute"])
+            let inserted = W.Node(id: 4, parentID: 1, depth: 1, path: "AXWindow[0]/AXGroup[1]",
+                                  attributes: ["AXRole": "AXGroup", "AXTitle": "Banner"])
+            func clock(_ text: String) -> W.Node {
+                W.Node(id: 5, parentID: 1, depth: 1, path: "AXWindow[0]/AXStaticText[9]",
+                       attributes: ["AXRole": "AXStaticText", "AXValue": text])
+            }
+            let snapshots = [
+                W.Snapshot(time: 0, nodes: [window, tile(speaking: false), stable, clock("00:01")]),
+                W.Snapshot(time: 1, nodes: [window, tile(speaking: true), inserted, stableShifted, clock("00:01")]),
+                W.Snapshot(time: 2, nodes: [window, tile(speaking: false), stableShifted, clock("00:02")]),
+                W.Snapshot(time: 3, nodes: [window, tile(speaking: true), stableShifted, clock("00:02")]),
+            ]
+            let events = zip(snapshots, snapshots.dropFirst()).flatMap { W.diff(from: $0, to: $1) }
+
+            s.expect(events.allSatisfy { $0.nodeID != 3 },
+                     "a node whose sibling index shifts is neither changed, removed nor added")
+            s.expect(events.contains(W.Event(time: 1, nodeID: 2, path: "AXWindow[0]/AXGroup[0]",
+                                             kind: .changed(attribute: "AXDescription", old: "Jane Doe", new: "Jane Doe, speaking"))),
+                     "the indicator's flip is reported with old and new values")
+            s.expect(events.contains(W.Event(time: 1, nodeID: 4, path: "AXWindow[0]/AXGroup[1]",
+                                             kind: .added(attributes: ["AXRole": "AXGroup", "AXTitle": "Banner"]))),
+                     "an inserted node is reported as added")
+            s.expect(events.contains(W.Event(time: 2, nodeID: 4, path: "AXWindow[0]/AXGroup[1]", kind: .removed)),
+                     "a vanished node is reported as removed")
+
+            let ranked = W.rankByChanges(events, limit: 40)
+            s.expectEqual(ranked.map(\.id), [2, 5], "nodes rank by change count: three flips before one change")
+            s.expectEqual(ranked.first?.attributeCounts, ["AXDescription": 3], "its three flips are counted per attribute")
+            s.expectEqual(W.rankByChurn(events, limit: 40),
+                          [W.Churn(parentPath: "AXWindow[0]", added: 1, removed: 1)],
+                          "add/remove churn is attributed to the parent role path")
         }
     }
 

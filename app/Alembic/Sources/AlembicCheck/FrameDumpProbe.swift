@@ -396,7 +396,7 @@ enum FrameDumpProbe {
         }
     }
 
-    private static func gitRoot(startingAt: String) -> String? {
+    static func gitRoot(startingAt: String) -> String? {
         var directory = URL(fileURLWithPath: startingAt, isDirectory: true).standardizedFileURL
         let fileManager = FileManager.default
         while true {

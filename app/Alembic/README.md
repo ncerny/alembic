@@ -134,7 +134,28 @@ none are part of the automated suite.
 |---|---|---|
 | `swift run AlembicCheck audio-watch [seconds]` | Live meter/level watch for the audio pipeline. | Microphone, Screen Recording |
 | `swift run AlembicCheck ax-dump [bundle-prefix] [--out path] [--max-visits n]` | Dumps the Accessibility tree of a running app (default: Teams) — used to re-derive `TeamsChatPoster`'s AX markers after a Teams UI update. | Accessibility |
+| `swift run AlembicCheck ax-watch <bundle-prefix> [--window-title <substring>] [--seconds n] [--interval seconds] [--attr name]... [--out dir] [--max-visits n]` | Snapshots an app's Accessibility tree repeatedly and reports which nodes change, appear or disappear — used to find where a meeting app exposes its active-speaker indicator. | Accessibility |
 | `swift run AlembicCheck frame-dump [bundle-prefix] [--meeting-title <title-prefix> \| --window-id <CGWindowID> \| --list-windows] [--out <path>] [--frames <n>] [--interval <seconds>] [--include-images]` | Captures live Teams meeting frames — **video only, no microphone/Speech Recognition** — and dumps OCR text/bounding boxes plus the catalogued `SpeakerLabelCatalog` regions and marker colors, to re-derive its geometry after a Teams UI change (SR-22). | **Screen Recording only** |
+
+`ax-watch` details: run it during a live call while different people talk.
+`summary.txt` ranks the nodes whose attributes changed most (with the titles
+of their nearest labeled ancestors, i.e. the participant tile) and the places
+where nodes appear and disappear; `changes.txt` has every event and
+`baseline.txt` the first snapshot. Values are compared in full; the text files
+clip long values to 200 characters, except old and new values of attribute
+changes in `changes.txt`. In a browser, pass `--window-title` so only the
+meeting window is walked; if the first snapshot walks no window (no title
+matches, or the app exposes no AX windows) it exits with an error and writes
+nothing. Apps are matched by raw bundle-ID prefix, so `com.microsoft.teams`
+also matches `com.microsoft.teams2`. Output goes to the gitignored
+`app/Alembic/.ax-watch-scratch/<timestamp>/`; `--out` may point outside the
+repo, but inside the repo only `app/Alembic/.ax-watch-scratch/` is allowed. It
+contains real participant names and on-screen text: never commit or share it.
+Before the first snapshot it tries to set `AXManualAccessibility` on each
+matched app (Electron apps expose web content only when asked) and turns it
+back off on exit if it was the one that turned it on. Chrome does not support
+the attribute and exposed its web content without it when tested. A
+`baseline.txt` with no `AXWebArea` nodes means web content was not exposed.
 
 `frame-dump` details:
 
@@ -219,6 +240,11 @@ Settings are stored in `UserDefaults` under:
 - `alembic.vocabulary.folderPath`
 
 ### Speaker attribution
+
+> **Frozen.** The Vision OCR path below stays off and is no longer extended. The replacement
+> (the meeting app's active-speaker indicator via Accessibility, plus on-device voice
+> diarization) is documented in
+> [`docs/3-speaker-attribution-v2/`](../../docs/3-speaker-attribution-v2/research.md).
 
 An opt-in **speaker attribution** feature (`docs/2-speaker-attribution/spec.md`)
 resolves a display name for far-end (`them`) transcript segments using
