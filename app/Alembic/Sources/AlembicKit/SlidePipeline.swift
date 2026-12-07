@@ -101,7 +101,7 @@ public actor SlidePipeline {
         guard gateDecision == .candidate else { return .gate(gateDecision) }
 
         guard case .other(let after) = await shares.read(),
-              after.pid == target.pid, after.windowFrame == target.windowFrame else {
+              after == target else {
             gate = SlideChangeGate(configuration: configuration.gate)
             return .dropped
         }

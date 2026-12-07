@@ -388,9 +388,10 @@ extension AlembicCheck {
             await h.pipeline.discard()
         }
 
-        await s.checkAsync("SlidePipeline: a candidate is dropped when the window moves during capture, then saved once stable") { s in
+        await s.checkAsync("SlidePipeline: a candidate is dropped when the shared surface moves during capture, then saved once stable") { s in
             let h = PipelineHarness()
-            let moved = ShareTarget(pid: 7, windowFrame: shareTarget.windowFrame.offsetBy(dx: 100, dy: 0), surfaceFrame: nil)
+            let moved = ShareTarget(pid: 7, windowFrame: shareTarget.windowFrame,
+                                    surfaceFrame: CGRect(x: 100, y: 80, width: 1000, height: 600))
             await h.meeting.set(reading: .other(shareTarget), slide: 0)
             var outcomes = await h.ticks(2)
             await h.meeting.set(duringCapture: .other(moved))
