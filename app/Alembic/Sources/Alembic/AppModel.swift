@@ -571,6 +571,8 @@ final class AppModel {
     /// Stops the active session and drains all pipelines (writer closes last).
     func stop() async {
         autoStartedTarget = nil
+        // The session keeps finalizing after this; slides stop with the recording.
+        await slideRecorder?.stop()
         await session.stop()
     }
 
