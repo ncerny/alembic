@@ -101,6 +101,12 @@ final class AppModel {
     /// cleared at the start of every eligible `start()` call.
     private(set) var attributionDiagnostic: String?
 
+    // MARK: Shared-screen slides (not observed)
+
+    /// The current recording's slide recorder and the task that stops it when the session ends.
+    @ObservationIgnored private var slideRecorder: SlideRecorder?
+    @ObservationIgnored private var slideLifecycleTask: Task<Void, Never>?
+
     // MARK: Auto-start detector (not observed)
 
     @ObservationIgnored private var detector: MeetingDetector?
@@ -362,6 +368,12 @@ final class AppModel {
         await attributionRuntime?.cleanup()
         attributionRuntime = nil
         attributionDiagnostic = nil
+        // Same capture-into-a-local hand-off for the previous run's slide recorder.
+        let previousSlides = slideRecorder
+        slideRecorder = nil
+        slideLifecycleTask?.cancel()
+        slideLifecycleTask = nil
+        await previousSlides?.stop()
 
         // Two independent gates, evaluated in order (§0.4/§0.5): (1) the
         // toggle + calibration gate (unrelated to which specific meeting is
@@ -424,6 +436,8 @@ final class AppModel {
         // Auto-started sessions get the silent-discard safety net; a deliberate
         // manual recording is never self-destructed.
         let discardWindow: TimeInterval? = autoStartedTarget != nil ? AppModel.silentDiscardWindow : nil
+        // Matches the origin `MeetingSession.start` takes at its first line, so slide times align.
+        let slideClockOrigin = HostClock.now()
         await session.start(target: target, discardIfSilentAfter: discardWindow)
         isPreparingModels = false
 
@@ -469,11 +483,36 @@ final class AppModel {
             }
         }
 
+        // Shared-screen slides: nil unless the app has confirmed share markers.
+        if case .recording = session.state, AppModel.slidesEnabled(), AccessibilityAuthorization.isTrusted(),
+           let outputURL = session.outputURL,
+           let recorder = SlideRecorder(
+               bundleID: target.id,
+               folder: outputURL.deletingPathExtension(),
+               sessionTime: { HostClock.now() - slideClockOrigin },
+               onDiagnostic: { print("[alembic] Slides: \($0)") }) {
+            let watchedSession = session
+            await recorder.start()
+            slideRecorder = recorder
+            slideLifecycleTask = Task {
+                await watchedSession.waitUntilFinished()
+                // A discarded session deleted its transcript, so its slide folder goes too.
+                if case .discarded = watchedSession.state { await recorder.discard() } else { await recorder.stop() }
+            }
+            print("[alembic] Slides: watching \(target.id) for shared screens")
+        }
+
         // Fire-and-forget: the disclosure poster retries for several seconds
         // while the meeting UI settles, so it must not block start()'s caller
         // (the detection handler) — otherwise back-to-back meeting transitions
         // would stall behind it.
         Task { await maybeDisclose(target: target, meetingTitle: windowTitle) }
+    }
+
+    /// `alembic.slides.enabled`; an unset key counts as on.
+    private static func slidesEnabled() -> Bool {
+        UserDefaults.standard.object(forKey: "alembic.slides.enabled") == nil
+            || UserDefaults.standard.bool(forKey: "alembic.slides.enabled")
     }
 
     /// Reads the current disclosure configuration from `UserDefaults`.

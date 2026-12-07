@@ -250,6 +250,60 @@ Shared-content views, participant rails, transcript/chat side panels, other part
 windows remain unsupported. They produce no attribution unless a future calibration pass adds a
 distinct frame signature, candidate geometry, marker evidence, and OCR validation.
 
+## 11. Shared-screen slides
+
+Alembic saves one image per distinct slide when **another** participant shares their screen
+(README → *Shared-screen slides*). It finds the share through Accessibility and captures it with
+one-shot `SCScreenshotManager` window screenshots, never an `SCStream`. Nothing is captured until an
+app has a `ShareMarkerCatalog` entry from §11b.
+
+### 11a. One-shot captures do not mark the screen as shared (COMPLETE — 2026-12-07)
+
+- [x] On 2026-12-07, macOS 26.6.2: `slides-capture-probe` ran 14 one-shot captures at a 2 s interval
+      over 40 s against a test window. NotificationCenter logged **no** `Set auxiliary state` line at
+      all. Control: the stream-based `frame-dump` on the same window logged `isScreenShared=1` when its
+      stream started and `isScreenShared=0` when it stopped.
+
+      To reproduce, in one terminal:
+      ```bash
+      swift run AlembicCheck frame-dump <bundle-prefix> --list-windows   # pick a test window's ID
+      swift run AlembicCheck slides-capture-probe --window-id <id> --interval 2 --seconds 40
+      ```
+      then, right after, in another:
+      ```bash
+      /usr/bin/log show --last 2m --predicate 'process == "NotificationCenter"' | grep -i 'auxiliary state'
+      ```
+      **Expected:** no lines. Use the full `/usr/bin/log` path: zsh has a builtin named `log`.
+      Repeat with `frame-dump <bundle-prefix> --window-id <id>` as the control; it should log `isScreenShared=1`
+      then `isScreenShared=0`.
+- [ ] Not checked: whether the purple screen-capture indicator appears for one-shot captures.
+
+### 11b. Per-app share-marker calibration
+
+For each app: join a call where another participant shares; run
+`swift run AlembicCheck share-dump <bundle-prefix>` (add `--web` for browsers); from the dump identify
+the markers for "another participant is sharing", "I am sharing" and the shared-content element; add a
+`ShareMarkerCatalog` entry; run `slides-capture-probe` on the meeting window. Keep every dump out of the
+repo (they contain participant names and on-screen text); delete them when done.
+
+- [ ] Zoom desktop.
+- [ ] Teams desktop.
+- [ ] Meet in Chrome (`--web`).
+- [ ] Meet in Safari (`--web`).
+
+### 11c. Acceptance matrix (once an app is calibrated)
+
+- [ ] Another person shares a deck. **Expected:** saved images equal the distinct slides ±1; a bullet
+      build ends as its fullest version; images are cropped to the shared content.
+- [ ] A chat message arrives mid-share. **Expected:** no extra slide.
+- [ ] The share stops and restarts. **Expected:** capture resumes; repeated slides are not saved twice.
+- [ ] You share. **Expected:** nothing captured.
+- [ ] Meet: switch tabs mid-share. **Expected:** no image of the other tab.
+- [ ] A meeting with no share. **Expected:** no slide folder.
+- [ ] Accessibility off. **Expected:** no slides; Settings says why.
+- [ ] Notifications still appear during a share, and the §11a log check shows no `isScreenShared=1`.
+- [ ] CPU over a 10-minute share stays low (Activity Monitor).
+
 ## Sign-off
 
 - [ ] **Acceptance:** a real Teams meeting produced an accurate, timestamped

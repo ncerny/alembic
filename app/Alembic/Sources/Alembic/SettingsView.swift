@@ -21,6 +21,7 @@ struct SettingsView: View {
     @AppStorage(DisclosurePolicy.DefaultsKey.teamsOnly) private var discloseTeamsOnly = true
     @AppStorage(DisclosurePolicy.DefaultsKey.message) private var discloseMessage = DisclosurePolicy.defaultMessage
     @AppStorage("alembic.attribution.enabled") private var attributionEnabled = false
+    @AppStorage("alembic.slides.enabled") private var slidesEnabled = true
     @State private var accessibilityTrusted = false
 
     init(model: AppModel) {
@@ -133,13 +134,7 @@ struct SettingsView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                if !accessibilityTrusted {
-                                    Button("Grant…") {
-                                        model.requestAccessibilityTrust()
-                                        accessibilityTrusted = model.isAccessibilityTrusted
-                                    }
-                                    Button("Settings") { model.openAccessibilitySettings() }
-                                }
+                                if !accessibilityTrusted { accessibilityButtons }
                             }
                         }
                     }
@@ -158,6 +153,32 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 } header: {
                     Text("Speaker Attribution")
+                        .font(.headline)
+                        .padding(.bottom, 4)
+                }
+
+                Section {
+                    Toggle("Save slides when someone else shares their screen", isOn: $slidesEnabled)
+
+                    if ShareMarkerCatalog.entries.isEmpty {
+                        Text("Not available yet: no meeting app's share markers have been confirmed.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if !accessibilityTrusted {
+                        HStack(spacing: 8) {
+                            Text("Needs Accessibility permission.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            accessibilityButtons
+                        }
+                    } else {
+                        Text("Slides are saved in a folder next to the transcript.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Shared-Screen Slides")
                         .font(.headline)
                         .padding(.bottom, 4)
                 }
@@ -184,6 +205,16 @@ struct SettingsView: View {
                 persist(sources)
             }
         }
+    }
+
+    /// Grant / open-Settings buttons for the Accessibility permission.
+    @ViewBuilder
+    private var accessibilityButtons: some View {
+        Button("Grant…") {
+            model.requestAccessibilityTrust()
+            accessibilityTrusted = model.isAccessibilityTrusted
+        }
+        Button("Settings") { model.openAccessibilitySettings() }
     }
 
     // MARK: - Rows
