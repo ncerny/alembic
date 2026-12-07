@@ -15,6 +15,7 @@ enum Subcommand: Equatable {
     case audioWatch(seconds: Double)
     case axDump(args: [String])
     case axWatch(args: [String])
+    case diarize(args: [String])
     case frameDump(args: [String])
     /// No subcommand argument at all — run the check suite.
     case checkSuite
@@ -38,6 +39,8 @@ enum SubcommandDispatch {
             return .axDump(args: Array(arguments.dropFirst(2)))
         case "ax-watch":
             return .axWatch(args: Array(arguments.dropFirst(2)))
+        case "diarize":
+            return .diarize(args: Array(arguments.dropFirst(2)))
         case "frame-dump":
             return .frameDump(args: Array(arguments.dropFirst(2)))
         default:
@@ -63,6 +66,8 @@ struct AlembicCheck {
         // - `swift run AlembicCheck ax-watch <bundle-prefix> [--window-title
         //    <substring>] [--seconds n] [--interval seconds] [--attr name]...
         //    [--out dir] [--max-visits n]`                    (AXWatchProbe)
+        // - `swift run AlembicCheck diarize <audio-file>... [--segment-seconds
+        //    n] [--expect-speakers n] [--models dir]`         (DiarizeProbe)
         // - `swift run AlembicCheck frame-dump [bundle-prefix] [--meeting-title
         //    <title> | --window-id <id> | --list-windows] [--out path]
         //    [--frames n] [--interval seconds] [--include-images]`
@@ -80,13 +85,15 @@ struct AlembicCheck {
             await AXDumpProbe.run(arguments: subArgs)
         case .axWatch(let subArgs):
             await AXWatchProbe.run(arguments: subArgs)
+        case .diarize(let subArgs):
+            await DiarizeProbe.run(arguments: subArgs)
         case .frameDump(let subArgs):
             await FrameDumpProbe.run(arguments: subArgs)
         case .unknown(let name):
             // An unrecognized subcommand must fail loudly, not silently run
             // the suite (running a diagnostic from a branch that predates it
             // would otherwise look like the diagnostic "passing" 700 checks).
-            print("AlembicCheck: unknown subcommand \"\(name)\" — expected audio-watch, ax-dump, ax-watch, or frame-dump, or no arguments for the check suite")
+            print("AlembicCheck: unknown subcommand \"\(name)\" — expected audio-watch, ax-dump, ax-watch, diarize, or frame-dump, or no arguments for the check suite")
             exit(64)  // EX_USAGE
         case .checkSuite:
             let suite = CheckSuite()

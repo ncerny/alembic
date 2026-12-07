@@ -243,6 +243,49 @@ extension AlembicCheck {
             s.expectEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2, "no temp file left behind")
         }
 
+        // MARK: (f) CoreML embedder input preparation (no model files needed)
+
+        s.check("CoreMLSpeakerEmbedder.resampled: 48 kHz to 16 kHz keeps length and timing, passes speech-band tones, removes tones above 8 kHz") { s in
+            func tone(_ hz: Double, rate: Double, seconds: Double = 1) -> [Float] {
+                (0..<Int(rate * seconds)).map { Float(0.5 * sin(2 * .pi * hz * Double($0) / rate)) }
+            }
+            guard let low = CoreMLSpeakerEmbedder.resampled(tone(1_000, rate: 48_000), from: 48_000),
+                  let high = CoreMLSpeakerEmbedder.resampled(tone(10_000, rate: 48_000), from: 48_000) else {
+                s.expect(false, "resampling returned nil"); return
+            }
+            s.expectEqual(low.count, 16_000, "1 s at 48 kHz becomes 16,000 samples")
+            let reference = tone(1_000, rate: 16_000)
+            let error = (500..<15_500).map { abs(low[$0] - reference[$0]) }.max() ?? 1
+            s.expect(error < 0.01, "1 kHz tone matches a 16 kHz 1 kHz tone sample for sample (max error \(error))")
+            let rms = (high[500..<15_500].reduce(0) { $0 + $1 * $1 } / 15_000).squareRoot()
+            s.expect(rms < 0.02, "10 kHz tone is filtered out, not aliased (rms \(rms), input 0.35)")
+            s.expect(CoreMLSpeakerEmbedder.resampled([], from: 48_000) == nil, "empty input has no audio")
+        }
+
+        s.check("CoreMLSpeakerEmbedder.modelWindows: a short span is repeated to fill one window; a long span is cut into equal pieces, each repeated") { s in
+            s.expectEqual(CoreMLSpeakerEmbedder.modelWindows(for: [1, 2, 3, 4], windowLength: 10),
+                          [[1, 2, 3, 4, 1, 2, 3, 4, 1, 2]], "short span tiled to the window")
+            let long = (0..<25).map(Float.init)
+            s.expectEqual(CoreMLSpeakerEmbedder.modelWindows(for: long, windowLength: 10), [
+                [0, 1, 2, 3, 4, 5, 6, 7, 0, 1],
+                [8, 9, 10, 11, 12, 13, 14, 15, 8, 9],
+                [16, 17, 18, 19, 20, 21, 22, 23, 24, 16],
+            ], "25 samples: three pieces of 8, 8, 9, each tiled to 10")
+            s.expectEqual(CoreMLSpeakerEmbedder.modelWindows(for: [], windowLength: 10), [], "no audio, no window")
+        }
+
+        s.check("AlembicCheck diarize: dispatched with its arguments, which parse into files and options or a usage error") { s in
+            let args = ["a.wav", "b.wav", "--segment-seconds", "3", "--expect-speakers", "3", "--models", "/m"]
+            s.expectEqual(SubcommandDispatch.resolve(arguments: ["AlembicCheck", "diarize"] + args), .diarize(args: args),
+                          "diarize dispatches with its sub-arguments")
+            s.expectEqual(DiarizeProbe.parse(args).options,
+                          DiarizeProbe.Options(files: ["a.wav", "b.wav"], segmentSeconds: 3, expectSpeakers: 3, models: "/m"),
+                          "files and every option parsed")
+            s.expect(DiarizeProbe.parse(["--segment-seconds", "3"]).options == nil, "no audio file is a usage error")
+            s.expect(DiarizeProbe.parse(["a.wav", "--segment-seconds", "0"]).options == nil, "non-positive window is a usage error")
+            s.expect(DiarizeProbe.parse(["a.wav", "--expect-speakers"]).options == nil, "option without a value is a usage error")
+        }
+
         // MARK: (d) off by default
 
         await s.checkAsync("MeetingSession without a diarizer: output bytes match the pre-diarization format, Vision attribution shape included") { s in
