@@ -141,8 +141,9 @@ enum AXWatchProbe {
         return standardAttributes.filter(set.contains) + set.subtracting(standardAttributes).sorted()
     }
 
+    /// Values are compared in full; only this text form clips them.
     static func render(_ attributes: [String: String]) -> String {
-        orderedNames(attributes.keys).map { "\($0)=\"\(attributes[$0]!)\"" }.joined(separator: " ")
+        orderedNames(attributes.keys).map { "\($0)=\"\(clip(attributes[$0]!))\"" }.joined(separator: " ")
     }
 
     // MARK: - Live glue (AX IPC; not pure-testable)
@@ -188,10 +189,10 @@ enum AXWatchProbe {
             switch arg {
             case "--window-title": windowTitle = value(arg).lowercased()
             case "--seconds":
-                guard let n = Double(value(arg)), n > 0 else { fail("--seconds must be a positive number") }
+                guard let n = Double(value(arg)), n.isFinite, n > 0 else { fail("--seconds must be a finite positive number") }
                 seconds = n
             case "--interval":
-                guard let n = Double(value(arg)), n >= 0 else { fail("--interval must be a non-negative number") }
+                guard let n = Double(value(arg)), n.isFinite, n >= 0 else { fail("--interval must be a finite non-negative number") }
                 interval = n
             case "--attr": extraAttributes.append(value(arg))
             case "--out": outArg = value(arg)
@@ -235,6 +236,14 @@ enum AXWatchProbe {
         }
         guard !apps.isEmpty else { fail("no running app matches bundle prefix \"\(bundlePrefix)\"") }
 
+        // Directories this run creates, deepest first, so an empty first
+        // snapshot can remove them again (rmdir never removes a non-empty one).
+        var createdDirs: [String] = []
+        var missing = outPath
+        while !missing.isEmpty, missing != "/", !FileManager.default.fileExists(atPath: missing) {
+            createdDirs.append(missing)
+            missing = (missing as NSString).deletingLastPathComponent
+        }
         do {
             try FileManager.default.createDirectory(atPath: outPath, withIntermediateDirectories: true)
         } catch {
@@ -349,6 +358,13 @@ enum AXWatchProbe {
             let walkStart = ProcessInfo.processInfo.systemUptime
             let snap = snapshot(time: walkStart - started)
             let walkEnd = ProcessInfo.processInfo.systemUptime
+            if previous == nil, snap.nodes.isEmpty {
+                restoreManualAccessibility()
+                for dir in createdDirs { rmdir(dir) }
+                fail("no window of the matched app(s) was walked"
+                     + (windowTitle.map { "; no window title contains \"\($0)\" (check --window-title)" } ?? "; the app(s) expose no Accessibility windows")
+                     + ". Nothing written.")
+            }
             walkDurations.append(walkEnd - walkStart)
             if snap.truncated { truncatedCount += 1 }
             if let previous { events += diff(from: previous, to: snap) } else { baseline = snap }
@@ -361,7 +377,8 @@ enum AXWatchProbe {
                              lastProgress, walkDurations.count, snap.nodes.count, (walkEnd - walkStart) * 1000))
             }
             // `--interval` spaces snapshot STARTS; a slow walk just runs back to back.
-            while !stop.isSet, ProcessInfo.processInfo.systemUptime < walkStart + interval {
+            // The wait never runs past the `--seconds` deadline.
+            while !stop.isSet, ProcessInfo.processInfo.systemUptime < min(walkStart + interval, started + seconds) {
                 try? await Task.sleep(for: .milliseconds(20))
             }
         }
@@ -391,13 +408,13 @@ enum AXWatchProbe {
                 .map { "\($0)×\(ranked.attributeCounts[$0]!)" }.joined(separator: ", ")
             summary += "\n#\(ranked.id) \(ranked.path) — \(ranked.changeCount) change(s): \(counts)\n"
             if let node = lastKnown[ranked.id] {
-                summary += "  now: \(render(node.attributes))\n"
+                summary += "  last seen: \(render(node.attributes))\n"
             }
             var ancestorID = lastKnown[ranked.id]?.parentID
             var shown = 0
             while let id = ancestorID, let ancestor = lastKnown[id], shown < 3 {
                 let label = ["AXTitle", "AXDescription"].compactMap { name in
-                    ancestor.attributes[name].map { "\(name)=\"\($0)\"" }
+                    ancestor.attributes[name].map { "\(name)=\"\(clip($0))\"" }
                 }
                 if !label.isEmpty {
                     summary += "  ancestor #\(ancestor.id) \(ancestor.attributes["AXRole"] ?? "?"): \(label.joined(separator: " "))\n"
@@ -441,25 +458,30 @@ enum AXWatchProbe {
         print("⚠️  Sensitive data warning: files under \(outPath) contain real participant names and on-screen text — never commit or share them.")
     }
 
-    /// Short string for a bool, number, string or string array; nil for
-    /// missing/error/unsupported values.
+    /// Full string (newlines flattened) for a bool, number, string or string
+    /// array; nil for missing/error/unsupported values. Never clipped, so a
+    /// change anywhere in a long value is still a change.
     private static func renderValue(_ value: AnyObject) -> String? {
         let cf = value as CFTypeRef
         let type = CFGetTypeID(cf)
         if type == CFStringGetTypeID() {
             let s = value as! String
-            return s.isEmpty ? nil : clip(s)
+            return s.isEmpty ? nil : flatten(s)
         }
         if type == CFBooleanGetTypeID() { return (value as! Bool) ? "true" : "false" }
         if type == CFNumberGetTypeID() { return (value as! NSNumber).stringValue }
         if type == CFArrayGetTypeID(), let strings = value as? [String] {
-            return strings.isEmpty ? nil : clip("[" + strings.joined(separator: ",") + "]")
+            return strings.isEmpty ? nil : flatten("[" + strings.joined(separator: ",") + "]")
         }
         return nil
     }
 
-    private static func clip(_ s: String, max: Int = 60) -> String {
-        let flat = s.replacingOccurrences(of: "\n", with: "\\n")
-        return flat.count <= max ? flat : String(flat.prefix(max)) + "…"
+    private static func flatten(_ s: String) -> String {
+        s.replacingOccurrences(of: "\n", with: "\\n")
+    }
+
+    /// For text output only (baseline.txt, summary.txt, added events).
+    private static func clip(_ s: String, max: Int = 200) -> String {
+        s.count <= max ? s : String(s.prefix(max)) + "…"
     }
 }

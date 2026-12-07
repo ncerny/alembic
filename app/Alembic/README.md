@@ -141,10 +141,15 @@ none are part of the automated suite.
 `summary.txt` ranks the nodes whose attributes changed most (with the titles
 of their nearest labeled ancestors, i.e. the participant tile) and the places
 where nodes appear and disappear; `changes.txt` has every event and
-`baseline.txt` the first snapshot. In a browser, pass `--window-title` so only
-the meeting window is walked. Output goes to the gitignored
-`app/Alembic/.ax-watch-scratch/<timestamp>/` unless `--out` points outside the
-repo or under a gitignored directory (the same policy as `frame-dump`). It
+`baseline.txt` the first snapshot. Values are compared in full; the text files
+clip long values to 200 characters, except old and new values of attribute
+changes in `changes.txt`. In a browser, pass `--window-title` so only the
+meeting window is walked; if the first snapshot walks no window (no title
+matches, or the app exposes no AX windows) it exits with an error and writes
+nothing. Apps are matched by raw bundle-ID prefix, so `com.microsoft.teams`
+also matches `com.microsoft.teams2`. Output goes to the gitignored
+`app/Alembic/.ax-watch-scratch/<timestamp>/`; `--out` may point outside the
+repo, but inside the repo only `app/Alembic/.ax-watch-scratch/` is allowed. It
 contains real participant names and on-screen text: never commit or share it.
 Before the first snapshot it tries to set `AXManualAccessibility` on each
 matched app (Electron apps expose web content only when asked) and turns it

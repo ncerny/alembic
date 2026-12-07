@@ -5400,11 +5400,15 @@ struct AlembicCheck {
                                        attributes: ["AXRole": "AXButton", "AXTitle": "Mute"])
             let inserted = W.Node(id: 4, parentID: 1, depth: 1, path: "AXWindow[0]/AXGroup[1]",
                                   attributes: ["AXRole": "AXGroup", "AXTitle": "Banner"])
+            func clock(_ text: String) -> W.Node {
+                W.Node(id: 5, parentID: 1, depth: 1, path: "AXWindow[0]/AXStaticText[9]",
+                       attributes: ["AXRole": "AXStaticText", "AXValue": text])
+            }
             let snapshots = [
-                W.Snapshot(time: 0, nodes: [window, tile(speaking: false), stable]),
-                W.Snapshot(time: 1, nodes: [window, tile(speaking: true), inserted, stableShifted]),
-                W.Snapshot(time: 2, nodes: [window, tile(speaking: false), stableShifted]),
-                W.Snapshot(time: 3, nodes: [window, tile(speaking: true), stableShifted]),
+                W.Snapshot(time: 0, nodes: [window, tile(speaking: false), stable, clock("00:01")]),
+                W.Snapshot(time: 1, nodes: [window, tile(speaking: true), inserted, stableShifted, clock("00:01")]),
+                W.Snapshot(time: 2, nodes: [window, tile(speaking: false), stableShifted, clock("00:02")]),
+                W.Snapshot(time: 3, nodes: [window, tile(speaking: true), stableShifted, clock("00:02")]),
             ]
             let events = zip(snapshots, snapshots.dropFirst()).flatMap { W.diff(from: $0, to: $1) }
 
@@ -5420,7 +5424,7 @@ struct AlembicCheck {
                      "a vanished node is reported as removed")
 
             let ranked = W.rankByChanges(events, limit: 40)
-            s.expectEqual(ranked.first?.id, 2, "the toggling node ranks first")
+            s.expectEqual(ranked.map(\.id), [2, 5], "nodes rank by change count: three flips before one change")
             s.expectEqual(ranked.first?.attributeCounts, ["AXDescription": 3], "its three flips are counted per attribute")
             s.expectEqual(W.rankByChurn(events, limit: 40),
                           [W.Churn(parentPath: "AXWindow[0]", added: 1, removed: 1)],
