@@ -32,7 +32,7 @@ enum ShareDumpProbe {
         }) else { fail("no running app matches bundle prefix \"\(prefix)\"") }
 
         let snapshot = ShareAccessibilitySnapshot.capture(
-            pid: app.processIdentifier, webAccessibility: web, maxNodes: maxNodes)
+            pid: app.processIdentifier, webAccessibility: web, maxNodes: maxNodes, timeBudget: 30)
         let destination = out ?? defaultPath()
         do {
             let encoder = JSONEncoder()

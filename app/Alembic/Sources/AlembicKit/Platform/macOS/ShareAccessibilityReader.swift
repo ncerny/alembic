@@ -11,10 +11,13 @@ public enum ShareAccessibilitySnapshot {
     ]
 
     /// The app's snapshot; its children are the app's windows. `webAccessibility`
-    /// sets `AXManualAccessibility` first so browsers expose web content.
+    /// sets `AXManualAccessibility` first so browsers expose web content. Past
+    /// `timeBudget` seconds the walk stops and returns the partial tree.
     public static func capture(
-        pid: Int32, webAccessibility: Bool, maxNodes: Int = 4000, maxDepth: Int = 60, timeout: Float = 0.25
+        pid: Int32, webAccessibility: Bool, maxNodes: Int = 4000, maxDepth: Int = 60, timeout: Float = 0.25,
+        timeBudget: TimeInterval = 1.0
     ) -> AXNodeSnapshot {
+        let deadline = ContinuousClock.now + .seconds(timeBudget)
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, timeout)
         if webAccessibility {
@@ -26,7 +29,7 @@ public enum ShareAccessibilitySnapshot {
         var queue: [(element: AXUIElement, index: Int, depth: Int)] =
             elements(app, kAXWindowsAttribute).map { ($0, 0, 1) }
         var head = 0
-        while head < queue.count, nodes.count < maxNodes {
+        while head < queue.count, nodes.count < maxNodes, ContinuousClock.now < deadline {
             let (element, parent, depth) = queue[head]
             head += 1
             AXUIElementSetMessagingTimeout(element, timeout)
