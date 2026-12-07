@@ -163,6 +163,7 @@ struct AlembicCheck {
 
         // --- ax-watch diagnostic (speaker attribution v2 discovery) ---
         checkAXWatchDiffAndRanking(s)
+        checkSlides(s)
     }
 
     // MARK: - Phase 8: pure permissions / first-run UX logic (no prompts)
