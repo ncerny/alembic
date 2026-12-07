@@ -1,5 +1,8 @@
 import Foundation
 import AlembicKit
+import CoreGraphics
+import ImageIO
+import Synchronization
 
 /// A rectangle in fingerprint block coordinates (8x8-sample blocks) painted with one value.
 private struct BlockPaint {
@@ -36,7 +39,7 @@ private func words(_ prefix: String, _ range: Range<Int>) -> Set<String> {
 }
 
 extension AlembicCheck {
-    static func checkSlides(_ s: CheckSuite) {
+    static func checkSlides(_ s: CheckSuite) async {
         checkSlideFingerprint(s)
         checkSlideChangeGate(s)
         checkSlideText(s)
@@ -44,6 +47,8 @@ extension AlembicCheck {
         checkShareStateAndMarkers(s)
         checkScreenshotGeometry(s)
         checkScreenshotManifest(s)
+        await checkSlidePipeline(s)
+        checkSlideImageFrame(s)
     }
 
     private static func checkSlideFingerprint(_ s: CheckSuite) {
@@ -334,5 +339,175 @@ extension AlembicCheck {
             s.expectEqual(try secondLines.map { try JSONDecoder().decode(ScreenshotManifestEvent.self, from: Data($0.utf8)).id },
                           ["s0001"], "a new writer starts a fresh JSONL")
         }
+    }
+
+    private static func checkSlidePipeline(_ s: CheckSuite) async {
+        await s.checkAsync("SlidePipeline: two slides and a repeat; OCR only for candidates, JPEG only for kept; discard") { s in
+            let h = PipelineHarness()
+            await h.meeting.set(reading: .other(shareTarget), slide: 0)
+            var outcomes = await h.ticks(3)
+            await h.meeting.set(slide: 1)
+            outcomes += await h.ticks(3)
+            await h.meeting.set(slide: 0)
+            outcomes += await h.ticks(3)
+            // The first frame of a new slide is masked as motion against the previous frame.
+            s.expectEqual(outcomes, [.idle, .gate(.pending), .decided(.kept(1)),
+                                     .gate(.noMaterialChange), .gate(.pending), .decided(.kept(2)),
+                                     .gate(.noMaterialChange), .gate(.pending), .decided(.same(1))],
+                          "first reading starts nothing; each slide settles; the repeat is the same slide")
+            s.expectEqual(try Data(contentsOf: h.folder.appendingPathComponent("01-alpha-plan.jpg")), Data([1]), "slide A bytes")
+            s.expectEqual(try Data(contentsOf: h.folder.appendingPathComponent("02-beta-review.jpg")), Data([2]), "slide B bytes")
+            let events = try String(contentsOf: h.folder.appendingPathComponent("screenshots.jsonl"), encoding: .utf8)
+                .split(separator: "\n").map { try JSONDecoder().decode(ScreenshotManifestEvent.self, from: Data($0.utf8)) }
+            s.expectEqual(events.map(\.kind), [.kept, .kept, .same], "manifest kinds")
+            s.expectEqual(events.map(\.at), [6, 12, 18], "manifest times from the injected clock")
+            s.expectEqual(await h.meeting.captures, 8, "no capture on the first reading")
+            s.expectEqual(h.meeting.calls.ocr.withLock { $0 }, 3, "OCR runs only for the 3 candidates")
+            s.expectEqual(h.meeting.calls.jpeg.withLock { $0 }, 2, "JPEG encoded only for the 2 kept slides")
+            await h.pipeline.discard()
+            s.expect(!FileManager.default.fileExists(atPath: h.folder.path), "discard() removes the session folder")
+        }
+
+        await s.checkAsync("SlidePipeline: no capture on a non-share tick while active; a restarted share starts a fresh gate") { s in
+            let h = PipelineHarness()
+            var outcomes: [SlidePipeline.TickOutcome] = []
+            for reading in [.other(shareTarget), .other(shareTarget), .none] as [ShareReading] {
+                await h.meeting.set(reading: reading)
+                outcomes += await h.ticks(1)
+            }
+            s.expectEqual(await h.meeting.captures, 1, "the .none tick captured nothing although the share is still active")
+            s.expect(!FileManager.default.fileExists(atPath: h.folder.path), "no folder before a kept slide")
+            for reading in [.other(shareTarget), .none, .none, .none, .other(shareTarget), .other(shareTarget), .other(shareTarget)] as [ShareReading] {
+                await h.meeting.set(reading: reading)
+                outcomes += await h.ticks(1)
+            }
+            s.expectEqual(outcomes, [.idle, .gate(.pending), .idle, .decided(.kept(1)), .idle, .idle, .idle,
+                                     .idle, .gate(.pending), .decided(.same(1))],
+                          "the same slide is a candidate again after the share ends and restarts")
+            s.expectEqual(await h.meeting.captures, 4, "captures only on active ticks whose reading is a share")
+            await h.pipeline.discard()
+        }
+
+        await s.checkAsync("SlidePipeline: a candidate is dropped when the window moves during capture, then saved once stable") { s in
+            let h = PipelineHarness()
+            let moved = ShareTarget(pid: 7, windowFrame: shareTarget.windowFrame.offsetBy(dx: 100, dy: 0), surfaceFrame: nil)
+            await h.meeting.set(reading: .other(shareTarget), slide: 0)
+            var outcomes = await h.ticks(2)
+            await h.meeting.set(duringCapture: .other(moved))
+            outcomes += await h.ticks(1)
+            s.expect(!FileManager.default.fileExists(atPath: h.folder.path), "nothing written for the dropped candidate")
+            outcomes += await h.ticks(2)
+            s.expectEqual(outcomes, [.idle, .gate(.pending), .dropped, .gate(.pending), .decided(.kept(1))], "outcomes")
+            s.expect(FileManager.default.fileExists(atPath: h.folder.appendingPathComponent("01-alpha-plan.jpg").path),
+                     "the slide is saved once the share is stable")
+            s.expectEqual(h.meeting.calls.ocr.withLock { $0 }, 1, "no OCR for the dropped candidate")
+            await h.pipeline.discard()
+        }
+    }
+
+    private static func checkSlideImageFrame(_ s: CheckSuite) {
+        s.check("SlideImageFrame: fingerprint row 0 is the image top; JPEG decodes to the same size") { s in
+            let (w, h) = (640, 352)
+            guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+                return s.expect(false, "context")
+            }
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            context.setFillColor(gray: 0, alpha: 1)
+            context.fill(CGRect(x: 0, y: h / 2, width: w, height: h / 2)) // y-up: the top half
+            guard let image = context.makeImage(), let frame = SlideImageFrame(image: image) else {
+                return s.expect(false, "image frame")
+            }
+            let half = SlideFingerprint.width * SlideFingerprint.height / 2 - SlideFingerprint.width * 4
+            s.expect(frame.fingerprint.samples.prefix(half).allSatisfy { $0 < 16 }, "top rows are black")
+            s.expect(frame.fingerprint.samples.suffix(half).allSatisfy { $0 > 239 }, "bottom rows are white")
+            s.expectEqual([frame.fingerprint.sourceWidth, frame.fingerprint.sourceHeight], [w, h], "source size")
+            guard let jpeg = frame.jpegData(), let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                  let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                return s.expect(false, "JPEG decodes")
+            }
+            s.expectEqual([decoded.width, decoded.height], [w, h], "JPEG pixel size")
+        }
+    }
+}
+
+private let shareTarget = ShareTarget(pid: 7, windowFrame: CGRect(x: 0, y: 0, width: 1200, height: 800), surfaceFrame: nil)
+
+/// Counts the lazy work done on fake frames.
+private final class FrameCalls: Sendable {
+    let ocr = Mutex(0)
+    let jpeg = Mutex(0)
+}
+
+private struct FakeFrame: SlideFrame {
+    let fingerprint: SlideFingerprint
+    let title: String
+    let jpeg: Data
+    let calls: FrameCalls
+    var width: Int { 1600 }
+    var height: Int { 1000 }
+
+    func recognizeText() async -> [SlideTextLine] {
+        calls.ocr.withLock { $0 += 1 }
+        return [SlideTextLine(text: title, box: CGRect(x: 0.1, y: 0.05, width: 0.8, height: 0.1))]
+    }
+
+    func jpegData() -> Data? {
+        calls.jpeg.withLock { $0 += 1 }
+        return jpeg
+    }
+}
+
+/// A scripted meeting: the current share reading, the slide on screen, and a
+/// reading that takes over while the next capture is in flight.
+private actor FakeMeeting: ShareReadingSource, SlideFrameSource {
+    private static let titles = ["Alpha Plan", "Beta Review"]
+    private var reading: ShareReading = .none
+    private var slideIndex = 0
+    private var duringCapture: ShareReading?
+    private(set) var captures = 0
+    nonisolated let calls = FrameCalls()
+
+    func set(reading: ShareReading? = nil, slide: Int? = nil, duringCapture: ShareReading? = nil) {
+        if let reading { self.reading = reading }
+        if let slide { slideIndex = slide }
+        if let duringCapture { self.duringCapture = duringCapture }
+    }
+
+    func read() -> ShareReading { reading }
+
+    func capture(_ target: ShareTarget) -> (any SlideFrame)? {
+        captures += 1
+        if let next = duringCapture { reading = next; duringCapture = nil }
+        return FakeFrame(fingerprint: slide(slideIndex), title: Self.titles[slideIndex],
+                         jpeg: Data([UInt8(slideIndex + 1)]), calls: calls)
+    }
+}
+
+private final class FakeClock: Sendable {
+    let seconds = Mutex(0.0)
+}
+
+/// A pipeline over a `FakeMeeting` whose clock advances 2 s before each tick.
+private final class PipelineHarness: Sendable {
+    let meeting = FakeMeeting()
+    let clock = FakeClock()
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("alembic-slides-\(UUID().uuidString)")
+    let pipeline: SlidePipeline
+
+    init() {
+        pipeline = SlidePipeline(shares: meeting, frames: meeting, folder: folder,
+                                 sessionTime: { [clock] in clock.seconds.withLock { $0 } })
+    }
+
+    func ticks(_ n: Int) async -> [SlidePipeline.TickOutcome] {
+        var outcomes: [SlidePipeline.TickOutcome] = []
+        for _ in 0..<n {
+            clock.seconds.withLock { $0 += 2 }
+            outcomes.append(await pipeline.tick())
+        }
+        return outcomes
     }
 }
