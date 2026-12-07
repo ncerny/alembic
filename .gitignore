@@ -35,3 +35,8 @@ whisper/
 # app/Alembic/README.md's "Diagnostics" section and
 # app/Alembic/MANUAL-VALIDATION.md §10a.
 app/Alembic/.frame-dump-scratch/
+
+# Alembic ax-watch diagnostic scratch output — contains real meeting
+# participant names and on-screen text from the Accessibility tree; never
+# committed. See app/Alembic/README.md's "Diagnostics" section.
+app/Alembic/.ax-watch-scratch/
