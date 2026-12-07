@@ -286,6 +286,9 @@ the markers for "another participant is sharing", "I am sharing" and the shared-
 `ShareMarkerCatalog` entry; run `slides-capture-probe` on the meeting window. Keep every dump out of the
 repo (they contain participant names and on-screen text); delete them when done.
 
+During a share, `share-dump` must not print its "snapshot is partial" warning on the app's real tree. If
+it does, raise the reader's limits before adding the entry: the reader treats a partial walk as no share.
+
 - [ ] Zoom desktop.
 - [ ] Teams desktop.
 - [ ] Meet in Chrome (`--web`).
@@ -303,6 +306,9 @@ repo (they contain participant names and on-screen text); delete them when done.
 - [ ] Accessibility off. **Expected:** no slides; Settings says why.
 - [ ] Notifications still appear during a share, and the §11a log check shows no `isScreenShared=1`.
 - [ ] CPU over a 10-minute share stays low (Activity Monitor).
+- [ ] Press Stop mid-share. **Expected:** recording stops at once; no slide is timestamped after the stop.
+- [ ] Discard: an auto-started silent session that saved slides. **Expected:** the slide folder is deleted
+      with the transcript.
 
 ## Sign-off
 
