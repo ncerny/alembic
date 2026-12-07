@@ -236,6 +236,11 @@ Settings are stored in `UserDefaults` under:
 
 ### Speaker attribution
 
+> **Frozen.** The Vision OCR path below stays off and is no longer extended. The replacement
+> (the meeting app's active-speaker indicator via Accessibility, plus on-device voice
+> diarization) is documented in
+> [`docs/3-speaker-attribution-v2/`](../../docs/3-speaker-attribution-v2/research.md).
+
 An opt-in **speaker attribution** feature (`docs/2-speaker-attribution/spec.md`)
 resolves a display name for far-end (`them`) transcript segments using
 on-device Vision OCR of the meeting app's active-speaker tile — never any
