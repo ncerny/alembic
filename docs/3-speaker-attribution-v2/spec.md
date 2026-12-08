@@ -1,10 +1,12 @@
 <!-- markdownlint-disable-file -->
 # Spec: Speaker Attribution v2 (AX first, diarization second)
 
-> **Status: design, not built.** Approved direction 2026-12-07; see [research.md](research.md) for
-> the diagnosis and decision. Nothing below exists in code yet except where a file:line is cited
-> (commit `50037b5`, paths under `app/Alembic/Sources/`). Per-app AX details come from the live
-> discovery in [ax-calibration.md](ax-calibration.md).
+> **Status: voice diarization built (opt-in, off by default); the AX watcher is not built yet.**
+> Approved direction 2026-12-07; see [research.md](research.md) for the diagnosis and decision.
+> Diarization was built before the AX watcher (Phase 3 ahead of Phase 2); its spike and measurements
+> are in [diarization-record.md](diarization-record.md). Everything else below is design; file:line
+> citations refer to commit `50037b5`, paths under `app/Alembic/Sources/`. Per-app AX details come
+> from the live discovery in [ax-calibration.md](ax-calibration.md).
 
 ## Goal
 
@@ -27,7 +29,7 @@ AX watcher per app ──► ActiveSpeakerTimeline (name intervals) ────
 |---|---|---|
 | **AX speaker watcher** | `AlembicKit/Platform/macOS/AXActiveSpeakerWatcher.swift` (new) | Reads the meeting app's AX tree a few times a second, or uses `AXObserver` notifications where the app emits them. Records "name X marked as speaking" intervals into the existing `ActiveSpeakerTimeline` (`AlembicKit/ActiveSpeakerTimeline.swift:122` `record`, `:199` `resolve`). Its default `retentionWindow` is 600 s (`AlembicKit/ActiveSpeakerTimeline.swift:80`), which conflicts with re-resolving the whole call at stop: AX intervals and per-segment voice embeddings must be retained for the whole call for the stop-time pass (a longer retention configuration or a separate store; decided in Phase 2/3). Electron apps need `AXManualAccessibility` set on the app element for web content to appear in the tree; Chrome rejected it in testing and exposed web content without it; Phase 1 discovery confirms per app. |
 | **`SpeakerAXCatalog`** | `AlembicKit/` (new, Foundation-only data) | Per-app indicator/name paths kept as **data**, mirroring `MeetingChatMarkers.teamsDefaults` (`AlembicKit/Platform/macOS/TeamsChatPoster.swift:57-93`). An app update means a data change, not a code change. Entries come only from [ax-calibration.md](ax-calibration.md) results. |
-| **`SpeakerDiarizer`** | `AlembicKit/Platform/macOS/` (new, CoreML) | Speaker embeddings over a **rolling in-memory buffer** of `them` audio (about 60 s). Assigns a voice cluster to each segment live; re-clusters globally at stop. No audio written to disk. Models bundled in the app; **no runtime download**. |
+| **`SpeakerDiarizer`** | **Built.** `AlembicKit/SpeakerDiarizer.swift`, `SpeakerClustering.swift`, `RollingAudioBuffer.swift` (Foundation-only); Core ML embedder in `AlembicKit/Platform/macOS/CoreMLSpeakerEmbedder.swift` | Speaker embeddings over a **rolling in-memory buffer** of `them` audio (120 s). Assigns a voice cluster to each segment live; re-clusters globally at stop. No audio written to disk. Models are fetched at **build time** by `fetch-models.sh` (pinned revision, SHA-256 checked) and bundled in the app; **no runtime download**. Setting `alembic.diarization.enabled`, default off; while on, the Vision OCR path is not engaged for that recording. |
 | **`SpeakerResolver`** | `AlembicKit/` (new, pure, Foundation-only) | Names each voice cluster by majority vote of the AX names overlapping its segments, then gives each segment its cluster's name. One voice keeps one name, which removes in-sentence flicker. Tested in `AlembicCheck` with fabricated intervals. |
 | **Provider** | new `AttributionProvider` implementation | Replaces the Vision provider in the `AppModel.start()` gate block (`Alembic/AppModel.swift:350-400`). `MeetingSession`'s per-segment query (`AlembicKit/MeetingSession.swift:486-541`) keeps its shape. |
 
@@ -54,7 +56,7 @@ Extends `TranscriptAttribution` (`AlembicKit/TranscriptEvent.swift:34-55`), whic
 | Field | Rule |
 |---|---|
 | `attribution.source` | `"ax"` \| `"ax+voice"` \| `"voice"` (existing `"vision"` stays decodable) |
-| `attribution.speaker` | **New.** `"Speaker N"`, stable for the whole call. Phase 2 (AX only, no voice clusters): one `Speaker N` per distinct display name, numbered by first appearance; a `them` line with no AX signal gets no `attribution` object. From Phase 3 on: present on every `them` line once the feature is on. |
+| `attribution.speaker` | **New.** `"Speaker N"`, stable for the whole call. As built (voice only): present on a `them` line whenever the diarizer labelled it; a line it did not label (audio no longer buffered, embedding failed, or labelling stopped after a timeout) has no `attribution` object. A segment too short to start the first speaker gets no live label but can get one at stop. Planned for the AX-only phase: one `Speaker N` per distinct display name, numbered by first appearance. |
 | `attribution.displayName` | Only when a real name is resolved; omitted otherwise. |
 | `attribution.confidence` | Optional, `[0, 1]`, as today. |
 
@@ -66,7 +68,7 @@ Example line (placeholder name):
 
 `.md` render: `[t] Jane Doe (them): …` with a name, `[t] Speaker 2 (them): …` without.
 
-Code that must change for this (Phase 2/3), noted so the design matches the code:
+Code that must change for this (Phase 2/3), noted so the design matches the code (all four done with Phase 3):
 
 - `MeetingSession` hard-codes `source: "vision"` when wrapping a provider result
   (`AlembicKit/MeetingSession.swift:537-541`); the provider must supply the source.
@@ -101,8 +103,8 @@ Code that must change for this (Phase 2/3), noted so the design matches the code
 |---|---|---|---|
 | 0 | `docs` | These three docs + README pointer (landed in one PR with the Phase 1 `ax-watch` tool) | Merged |
 | 1 | `chore(check)` | `swift run AlembicCheck ax-watch …` diagnostic (landed with the Phase 0 docs; a diagnostic that does not change the shipped app, so no release); live discovery on Meet (Chrome), Zoom, Teams (still open) | Per app: stable indicator found, or app is voice-only |
-| 2 | `feat(attribution)` | `SpeakerAXCatalog` for confirmed apps, `AXActiveSpeakerWatcher`, `SpeakerResolver` (AX-only), schema fields, setting `alembic.speakers.enabled` (default on only after Phase 4) | Resolver checks green |
-| 3 | `feat(diarization)` | Library spike, `SpeakerDiarizer`, cluster voting, stop-time rewrite, `swift run AlembicCheck diarize <audio-file>` | CI clip of 2–3 macOS `say` voices, built at test time, yields the right speaker count |
+| 2 | `feat(attribution)` | `SpeakerAXCatalog` for confirmed apps, `AXActiveSpeakerWatcher`, `SpeakerResolver` (AX + voice cluster voting), setting `alembic.speakers.enabled` (default on only after Phase 4). Not built yet; now follows Phase 3 | Resolver checks green |
+| 3 | `feat(diarization)` | **Built first.** Library spike, `SpeakerDiarizer`, stop-time rewrite, `speaker` schema field, setting `alembic.diarization.enabled` (default off), build-time model fetch, `swift run AlembicCheck diarize <audio-file>`. Cluster voting with AX names moves to Phase 2 | CI clip of 3 macOS `say` voices, built at test time, yields 3 speakers |
 | 4 | validation | Real calls (below) | Pass bar met; gates default-on and release |
 | 5 | downstream consumers | Document the new fields for anything that reads the transcripts: names now come from the app's indicator; `Speaker N` = consistent unnamed voice | Fields documented |
 | 6 | optional | Diarize the mic too: the local user's voice is the dominant cluster; others become `Room speaker N` on `you` lines | Owner decides timing |
@@ -134,8 +136,7 @@ Code that must change for this (Phase 2/3), noted so the design matches the code
 - **Labels final only after the call ends.** Live labels can change at the stop-time rewrite.
   Acceptable for the live window? (Proposed: yes; the saved file is what matters.)
 - **Phase 6 timing:** room speaker on the mic now or later.
-- **Diarization library:** FluidAudio (Swift/CoreML, Apache-2.0) vs an own thin CoreML wrapper.
-  A spike (about a day) decides: model licenses, models load only from the app bundle, no
-  `URLSession` code in the target, latency and memory on a 60-minute call.
+- ~~**Diarization library**~~ Decided: own thin Core ML wrapper; FluidAudio links download code
+  into the binary. See [diarization-record.md](diarization-record.md).
 - **Per-app AX availability** is unknown until Phase 1; an app without a stable indicator ships
   voice-only.

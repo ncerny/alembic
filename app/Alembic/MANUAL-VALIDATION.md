@@ -250,6 +250,26 @@ Shared-content views, participant rails, transcript/chat side panels, other part
 windows remain unsupported. They produce no attribution unless a future calibration pass adds a
 distinct frame signature, candidate geometry, marker evidence, and OCR validation.
 
+## 11. Voice speaker labels — real call (opt-in, any meeting app)
+
+Automated checks cover the clustering, the stop-time rewrite and a three-voice CI clip; only a real
+call shows how the models handle meeting audio.
+
+- [ ] Use an app built with `bash build.sh` (it bundles the speaker models). In Settings, turn on
+      **Label far-end speakers by voice**. **Expected:** the toggle is enabled (not greyed out).
+- [ ] Record a call with **at least two remote people** who each talk for more than a few seconds.
+- [ ] During the call, trigger a notification (e.g. a message from another device).
+      **Expected:** the banner appears (voice labels use no screen capture).
+- [ ] **Expected during the call:** the live window shows `Speaker N` on far-end lines; the menu
+      shows no "Speaker labels stopped" warning.
+- [ ] Stop and open the saved `.md`. **Expected:** far-end lines read `[hh:mm:ss] Speaker N (them): …`,
+      and each remote person maps to one label (no person split across labels, no two people merged).
+- [ ] **Record numbers only** (no names, no transcript text): meeting app, number of remote people,
+      number of `Speaker N` labels in the final file, share of `them` lines labelled, rough share of
+      lines on the wrong label, whether the notification appeared, and whether the warning appeared.
+      Put them in `docs/3-speaker-attribution-v2/validation-record.md`, then delete the local
+      transcript if it was only a test.
+
 ## Sign-off
 
 - [ ] **Acceptance:** a real Teams meeting produced an accurate, timestamped

@@ -731,7 +731,7 @@ public actor VisionSpeakerAttributor: AttributionProvider {
             }
         }
 
-        guard recognized.count == 1, let selected = recognized.first else {
+        guard recognized.count == 1, let selected = recognized.first, let name = selected.displayName else {
             // Multiple outlined tiles whose labels both resolve are genuine
             // ambiguity/crosstalk. Marker collisions whose label crop contains
             // no usable name are ignored rather than blocking the one
@@ -740,7 +740,7 @@ public actor VisionSpeakerAttributor: AttributionProvider {
             return
         }
         recordOutcome(
-            .detected(name: selected.displayName, confidence: selected.confidence),
+            .detected(name: name, confidence: selected.confidence),
             frameTime: frame.sessionTime
         )
     }

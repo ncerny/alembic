@@ -101,6 +101,21 @@ final class AppModel {
     /// cleared at the start of every eligible `start()` call.
     private(set) var attributionDiagnostic: String?
 
+    /// Why voice speaker labels are off for this run although their toggle is
+    /// on (models missing or failing to load), or `nil`. Set and cleared by
+    /// `start()`; shown in the menu.
+    private(set) var voiceLabelsDiagnostic: String?
+
+    /// The voice-diarization embedder, loaded (and warmed) by the first
+    /// `start()` that engages voice speaker labels and kept for later sessions.
+    @ObservationIgnored private var speakerEmbedder: CoreMLSpeakerEmbedder?
+
+    /// Per-segment attribution budget when voice diarization is engaged. One
+    /// embedding can take longer than the 2 s default under load, and the
+    /// session's circuit breaker stops labelling for the rest of the call
+    /// after a single timeout.
+    private static let diarizationQueryTimeout: Duration = .seconds(5)
+
     // MARK: Auto-start detector (not observed)
 
     @ObservationIgnored private var detector: MeetingDetector?
@@ -159,6 +174,7 @@ final class AppModel {
     private static func buildSession(
         source: ScreenCaptureKitSource,
         attributionProvider: (any AttributionProvider)?,
+        diarizer: SpeakerDiarizer? = nil,
         localeBox: LocaleBox,
         vocabularyBox: VocabularyBox,
         contextBox: MeetingContextBox
@@ -195,7 +211,11 @@ final class AppModel {
             meterUpdates: source.meterUpdates,
             sourceErrors: mappedErrors,
             clockOrigin: { HostClock.now() },
-            attributionProvider: attributionProvider
+            attributionProvider: attributionProvider,
+            attributionQueryTimeout: diarizer == nil
+                ? MeetingSession.defaultAttributionQueryTimeout
+                : diarizationQueryTimeout,
+            diarizer: diarizer
         )
     }
 
@@ -241,6 +261,24 @@ final class AppModel {
         return (source, runtime)
     }
 
+    /// A fresh `SpeakerDiarizer` for one session, around the bundled speaker
+    /// models (loaded and warmed once, then reused), or a diagnostic saying
+    /// why voice labels are off for this run. Never throws: a recording must
+    /// start without diarization rather than not at all.
+    private func prepareDiarizer() async -> (diarizer: SpeakerDiarizer?, diagnostic: String?) {
+        if let speakerEmbedder { return (SpeakerDiarizer(embedder: speakerEmbedder), nil) }
+        guard let directory = CoreMLSpeakerEmbedder.bundledModelDirectory() else {
+            return (nil, "Voice speaker labels are off for this recording: the speaker models are not in this build.")
+        }
+        do {
+            let embedder = try await CoreMLSpeakerEmbedder.load(from: directory)
+            speakerEmbedder = embedder
+            return (SpeakerDiarizer(embedder: embedder), nil)
+        } catch {
+            return (nil, "Voice speaker labels are off for this recording: the speaker models could not be loaded (\(error)).")
+        }
+    }
+
     // MARK: - Target enumeration
 
     /// Enumerates capturable apps and auto-selects a likely Teams target.
@@ -270,6 +308,11 @@ final class AppModel {
     /// meeting-window title matches that entry's `layoutRequirement`. The
     /// attributor then applies per-candidate frame-shape and marker gates for
     /// the calibrated 1-on-1 and seven-person Gallery layouts.
+    ///
+    /// Voice speaker labels are engaged instead when the
+    /// `alembic.diarization.enabled` toggle is on and the bundled speaker
+    /// models load. While that toggle is on the Vision gate is skipped for the
+    /// run, even when the models are missing or fail to load.
     func start() async {
         guard let target = selectedTarget, !isPreparingModels else { return }
 
@@ -347,7 +390,17 @@ final class AppModel {
         // lookup/type from `speakerEntry` (the `markersValidated` gate, §0.4):
         // `appMatch` has no `markersValidated` field, `speakerEntry` has no
         // title/hints fields — never conflate the two.
-        let attributionEnabled = UserDefaults.standard.bool(forKey: "alembic.attribution.enabled")
+        //
+        // Voice speaker labels (opt-in, off by default): while their toggle is
+        // on, the Vision attribution gate below is never entered for this run
+        // (no window-title probe, no `.audioPlusAttribution` video upgrade),
+        // whether or not a diarizer could be made. A missing or unloadable
+        // model never blocks the recording.
+        let diarizationEnabled = UserDefaults.standard.bool(forKey: "alembic.diarization.enabled")
+        let diarization: (diarizer: SpeakerDiarizer?, diagnostic: String?) =
+            diarizationEnabled ? await prepareDiarizer() : (nil, nil)
+        let attributionEnabled = !diarizationEnabled
+            && UserDefaults.standard.bool(forKey: "alembic.attribution.enabled")
         let appMatch = MeetingAppCatalog.match(bundleID: target.id)
         let speakerEntry = SpeakerLabelCatalog.match(bundleID: target.id)
 
@@ -362,6 +415,10 @@ final class AppModel {
         await attributionRuntime?.cleanup()
         attributionRuntime = nil
         attributionDiagnostic = nil
+        voiceLabelsDiagnostic = diarization.diagnostic
+        if let text = diarization.diagnostic {
+            print("[alembic] Voice labels diagnostic: \(text)")
+        }
 
         // Two independent gates, evaluated in order (§0.4/§0.5): (1) the
         // toggle + calibration gate (unrelated to which specific meeting is
@@ -397,6 +454,19 @@ final class AppModel {
             )
             attributionRuntime = runtime
             attributionSource = source
+        } else if let diarizer = diarization.diarizer {
+            // Audio-only source, as when attribution is off; the diarizer
+            // labels the far-end audio instead.
+            session = AppModel.buildSession(
+                source: ScreenCaptureKitSource(),
+                attributionProvider: nil,
+                diarizer: diarizer,
+                localeBox: localeBox,
+                vocabularyBox: vocabularyBox,
+                contextBox: contextBox
+            )
+            // Keep the menu's app picker populated; leaves state `.selecting`.
+            await session.loadTargets()
         }
 
         let appHints = appMatch?.app.titleHints ?? []

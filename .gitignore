@@ -40,3 +40,7 @@ app/Alembic/.frame-dump-scratch/
 # participant names and on-screen text from the Accessibility tree; never
 # committed. See app/Alembic/README.md's "Diagnostics" section.
 app/Alembic/.ax-watch-scratch/
+
+# Diarization Core ML models, downloaded and checksum-verified by
+# app/Alembic/fetch-models.sh (build.sh runs it); never committed.
+app/Alembic/Models/

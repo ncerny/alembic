@@ -18,14 +18,20 @@ public protocol AttributionProvider: Sendable {
     func attribution(forThemSegment window: ClosedRange<Double>) async -> SpeakerAttributionResult?
 }
 
-/// A resolved `(displayName, confidence)` pair from an `AttributionProvider`.
-/// Kept distinct from `TranscriptAttribution` (the on-disk shape): this is the
-/// provider's raw output before Phase 3 wraps it as
-/// `TranscriptAttribution(source: "vision", confidence:, displayName:)`.
+/// A resolved display name and/or speaker label, with confidence, from an
+/// `AttributionProvider`. Kept distinct from `TranscriptAttribution` (the
+/// on-disk shape): this is the provider's raw output before `MeetingSession`
+/// wraps it as `TranscriptAttribution(source:confidence:displayName:speaker:)`.
 public struct SpeakerAttributionResult: Sendable, Equatable {
+    /// Provenance token written to `attribution.source`. Defaults to
+    /// `"vision"` (the OCR provider); a voice-only result uses `"voice"`.
+    public let source: String
     /// Normalized display name (already passed through `SpeakerNameNormalizer`
-    /// by the producer — this type does not itself normalize).
-    public let displayName: String
+    /// by the producer — this type does not itself normalize), or `nil` for a
+    /// result that only carries a `speaker` label.
+    public let displayName: String?
+    /// Session-stable `"Speaker N"` label, when the provider assigns one.
+    public let speaker: String?
     /// Confidence, always in `[0, 1]` (DR-3). `init` **clamps** rather than
     /// rejects: a provider is best-effort (see the protocol doc) and a
     /// slightly out-of-range raw score (e.g. a Vision confidence the caller
@@ -36,8 +42,10 @@ public struct SpeakerAttributionResult: Sendable, Equatable {
     /// site.
     public let confidence: Double
 
-    public init(displayName: String, confidence: Double) {
+    public init(displayName: String?, speaker: String? = nil, confidence: Double, source: String = "vision") {
+        self.source = source
         self.displayName = displayName
+        self.speaker = speaker
         self.confidence = confidence.clamped(to: 0...1)
     }
 }

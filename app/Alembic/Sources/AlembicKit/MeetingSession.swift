@@ -141,6 +141,13 @@ public final class MeetingSession {
     /// of depending on a real multi-second sleep racing a fixed wall-clock
     /// assertion (§2.4).
     @ObservationIgnored private let attributionQueryTimeout: Duration
+    /// Optional voice diarizer. When set it is fed the `them` audio, it is
+    /// the session's attribution provider (replacing `attributionProvider`),
+    /// and its final labels are written back to both files at stop.
+    @ObservationIgnored private let diarizer: SpeakerDiarizer?
+    /// Finalized events in the order they were written, kept only when a
+    /// diarizer is set so the stop-time rewrite preserves the file's order.
+    @ObservationIgnored private var writtenEvents: [TranscriptEvent] = []
 
     // MARK: - Internal session machinery (not observed)
 
@@ -244,6 +251,12 @@ public final class MeetingSession {
     ///     budget). Injectable so tests can supply a short, deterministic budget
     ///     instead of depending on a real multi-second sleep racing a fixed
     ///     wall-clock assertion (§2.4).
+    ///   - diarizer: optional on-device voice diarizer (`nil` by default, which
+    ///     keeps today's output byte for byte). When set it receives the
+    ///     `them` audio, labels finalized `them` segments through the same
+    ///     bounded per-segment query (and is used *instead of*
+    ///     `attributionProvider`), and at stop its final labels replace the
+    ///     live ones in both transcript files.
     public init(
         audioSource: any AudioSource,
         engineFactory: @escaping @Sendable (SourceTag, SessionClock) -> any TranscriptionEngine,
@@ -252,7 +265,8 @@ public final class MeetingSession {
         sourceErrors: AsyncStream<String>? = nil,
         clockOrigin: @escaping @Sendable () -> Double = { 0 },
         attributionProvider: (any AttributionProvider)? = nil,
-        attributionQueryTimeout: Duration = MeetingSession.defaultAttributionQueryTimeout
+        attributionQueryTimeout: Duration = MeetingSession.defaultAttributionQueryTimeout,
+        diarizer: SpeakerDiarizer? = nil
     ) {
         self.audioSource = audioSource
         self.engineFactory = engineFactory
@@ -260,8 +274,9 @@ public final class MeetingSession {
         self.meterUpdates = meterUpdates
         self.sourceErrors = sourceErrors
         self.clockOrigin = clockOrigin
-        self.attributionProvider = attributionProvider
+        self.attributionProvider = diarizer ?? attributionProvider
         self.attributionQueryTimeout = attributionQueryTimeout
+        self.diarizer = diarizer
     }
 
     // MARK: - Target selection
@@ -300,6 +315,7 @@ public final class MeetingSession {
         selectedTarget = target
         discardIfSilent = discardIfSilentAfter != nil
         finalizedTranscript = []
+        writtenEvents = []
         volatileLines = [:]
         meterLevels = [:]
         elapsedDuration = 0
@@ -361,8 +377,12 @@ public final class MeetingSession {
         // back into the @MainActor session is an explicit `await`.
         let source = audioSource
         let routed = engines
+        let diarizer = diarizer
         bufferTask = Task.detached {
             for await chunk in source.buffers {
+                // Buffer `them` audio before the recognizer sees it, so a
+                // segment it finalizes is always already in the diarizer.
+                if chunk.source == .them { await diarizer?.append(chunk) }
                 if let engine = routed[chunk.source] {
                     await engine.append(chunk)
                 }
@@ -458,6 +478,7 @@ public final class MeetingSession {
                 self.insertFinalized(attributed)
                 self.volatileLines[event.source] = nil
                 if let writer = self.writer {
+                    if self.diarizer != nil { self.writtenEvents.append(attributed) }
                     await writer.append(attributed)
                     if let writeError = await writer.lastWriteError {
                         self.lastWarning = "Transcript write warning: \(self.message(for: writeError))"
@@ -504,6 +525,10 @@ public final class MeetingSession {
             // issuing another query — bounding the number of abandoned
             // provider tasks a single session can ever accumulate to at most
             // one.
+            if !attributionDisabledAfterTimeout, diarizer != nil {
+                // Voice labels are user-visible; say once that they stopped.
+                lastWarning = "Speaker labels stopped for the rest of this recording (labelling a segment took too long)."
+            }
             attributionDisabledAfterTimeout = true
             return event
         case .resolved(let value):
@@ -534,10 +559,12 @@ public final class MeetingSession {
         guard result.confidence.isFinite, result.confidence > 0,
               (0...1).contains(result.confidence) else { return event }
 
+        guard result.displayName != nil || result.speaker != nil else { return event }
         let attribution = TranscriptAttribution(
-            source: "vision",
+            source: result.source,
             confidence: result.confidence,
-            displayName: result.displayName
+            displayName: result.displayName,
+            speaker: result.speaker
         )
         return TranscriptEvent(
             id: event.id, kind: event.kind, source: event.source,
@@ -803,12 +830,40 @@ public final class MeetingSession {
         meterTask?.cancel(); meterTask = nil
         errorTask?.cancel(); errorTask = nil
 
+        await applyFinalSpeakerLabels()
+
         // 6: close the writer only after every finalized result is consumed.
         let canonical = writer?.outputURL
         let readable = writer?.readableURL
         await writer?.close()
         writer = nil
         return (canonical, readable)
+    }
+
+    /// Re-clusters the call's voice embeddings and rewrites both transcript
+    /// files with the final `Speaker N` labels (they may differ from the live
+    /// ones). A no-op without a diarizer or when it labelled nothing.
+    private func applyFinalSpeakerLabels() async {
+        guard let diarizer, let writer else { return }
+        let finals = await diarizer.finalAttributions()
+        guard !finals.isEmpty else { return }
+        func relabel(_ event: TranscriptEvent) -> TranscriptEvent {
+            guard event.source == .them,
+                  let result = finals[event.start...max(event.start, event.end)],
+                  result.confidence.isFinite, result.confidence > 0 else { return event }
+            return TranscriptEvent(
+                id: event.id, kind: event.kind, source: event.source,
+                start: event.start, end: event.end, text: event.text,
+                attribution: TranscriptAttribution(
+                    source: result.source, confidence: result.confidence,
+                    displayName: result.displayName, speaker: result.speaker))
+        }
+        finalizedTranscript = finalizedTranscript.map(relabel)
+        do {
+            try await writer.rewrite(writtenEvents.map { FinalizedSegmentDTO(event: relabel($0)) })
+        } catch {
+            lastWarning = "Could not apply final speaker labels: \(message(for: error))"
+        }
     }
 
     // MARK: - Silent-session discard (auto-started sessions only)

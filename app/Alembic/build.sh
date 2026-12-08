@@ -1,10 +1,17 @@
 #!/bin/bash
 # Build Alembic (macOS 26+ menu-bar app) and package it as a signed .app bundle.
 #
-# This is the CANONICAL packaging entry point for Alembic. It performs a clean
-# release build with SwiftPM, assembles the .app bundle, codesigns it, and
-# verifies the resulting signature so macOS TCC can grant Screen Recording /
-# Microphone / Speech Recognition permissions.
+# This is the CANONICAL packaging entry point for Alembic. It fetches the voice
+# diarization models (fetch-models.sh), performs a clean release build with
+# SwiftPM, assembles the .app bundle (the models and THIRD-PARTY-NOTICES.md go
+# into Contents/Resources), codesigns it, and verifies the resulting signature
+# so macOS TCC can grant Screen Recording / Microphone / Speech Recognition
+# permissions.
+#
+# The first build needs network: fetch-models.sh downloads about 15 MB of Core
+# ML models from a pinned Hugging Face revision into Models/ (gitignored) and
+# checks every file's SHA-256 against models.sha256. Later builds reuse the
+# verified copy without network. The app itself never downloads anything.
 #
 # ## TCC identity stability (important)
 # macOS keys permission grants (especially Screen Recording) to the app's code
@@ -37,8 +44,8 @@
 # It mirrors the Milestone 0 spike (spike/realtime-transcribe/build.sh) but uses
 # SwiftPM instead of a single-file `swiftc` invocation, and emits an .app bundle.
 #
-# Requires Xcode Command Line Tools (swift). Xcode.app is NOT required; this
-# script never invokes `xcodebuild`.
+# Requires Xcode Command Line Tools (swift), plus curl and shasum for the model
+# fetch. Xcode.app is NOT required; this script never invokes `xcodebuild`.
 #
 # Usage:
 #   bash build.sh             Clean build, package, sign, verify.
@@ -151,6 +158,10 @@ if ! command -v swift >/dev/null 2>&1; then
     exit 1
 fi
 
+# Fetch (or re-verify) the diarization models first, so a network or checksum
+# failure stops the build before the slow compile.
+bash "$SCRIPT_DIR/fetch-models.sh"
+
 echo "==> Building ${EXECUTABLE} (release, Swift 6 strict concurrency)…"
 swift build -c release --package-path "$SCRIPT_DIR"
 
@@ -163,6 +174,9 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_DIR/MacOS"
 cp "$BIN_PATH/$EXECUTABLE" "$APP_DIR/MacOS/$EXECUTABLE"
 cp "$SCRIPT_DIR/Info.plist" "$APP_DIR/Info.plist"
+mkdir -p "$APP_DIR/Resources"
+cp -R "$SCRIPT_DIR/Models/FBank.mlmodelc" "$SCRIPT_DIR/Models/Embedding.mlmodelc" "$APP_DIR/Resources/"
+cp "$SCRIPT_DIR/THIRD-PARTY-NOTICES.md" "$APP_DIR/Resources/"
 if [[ -n "${ALEMBIC_VERSION:-}" ]]; then
     echo "==> Stamping version ${ALEMBIC_VERSION}…"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${ALEMBIC_VERSION}" "$APP_DIR/Info.plist"

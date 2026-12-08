@@ -12,7 +12,7 @@ import Foundation
 /// Optionally it also emits a human-readable render (`.md`) alongside the
 /// canonical file, with lines of the form `[hh:mm:ss] source: text`, or
 /// `[hh:mm:ss] <displayName> (<source>): text` when the segment carries a
-/// resolved `attribution.displayName`.
+/// resolved `attribution.displayName` (else `attribution.speaker`).
 ///
 /// ## Canonical schema decision
 /// The `.jsonl` is **uniform: one `FinalizedSegmentDTO` per line, nothing else.**
@@ -44,6 +44,8 @@ public actor TranscriptWriter {
 
     private let jsonlHandle: FileHandle
     private let readableHandle: FileHandle?
+    /// The `.md` frontmatter block, kept so ``rewrite(_:)`` can re-render it.
+    private let readableHeader: String?
     private let encoder: JSONEncoder
     private var isClosed = false
 
@@ -96,9 +98,11 @@ public actor TranscriptWriter {
             let frontmatter = context.yamlFrontmatter() + "\n"
             try handle.write(contentsOf: Data(frontmatter.utf8))
             self.readableHandle = handle
+            self.readableHeader = frontmatter
         } else {
             self.readableURL = nil
             self.readableHandle = nil
+            self.readableHeader = nil
         }
 
         let enc = JSONEncoder()
@@ -151,19 +155,7 @@ public actor TranscriptWriter {
     /// is trimmed; empty/whitespace-only segments are skipped.
     public func append(_ dto: FinalizedSegmentDTO) {
         guard !isClosed else { return }
-
-        let trimmed = dto.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        // Re-stamp with the trimmed text so disk content matches the render.
-        let normalized = FinalizedSegmentDTO(
-            schemaVersion: dto.schemaVersion,
-            start: dto.start,
-            end: dto.end,
-            source: dto.source,
-            text: trimmed,
-            attribution: dto.attribution
-        )
+        guard let normalized = Self.normalized(dto) else { return }
 
         do {
             var line = try encoder.encode(normalized)
@@ -181,6 +173,97 @@ public actor TranscriptWriter {
             segmentCount += 1
         } catch {
             lastWriteError = error
+        }
+    }
+
+    /// Re-stamps `dto` with trimmed text so disk content matches the render;
+    /// `nil` for empty/whitespace-only text, which is never persisted.
+    private static func normalized(_ dto: FinalizedSegmentDTO) -> FinalizedSegmentDTO? {
+        let trimmed = dto.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return FinalizedSegmentDTO(
+            schemaVersion: dto.schemaVersion,
+            start: dto.start,
+            end: dto.end,
+            source: dto.source,
+            text: trimmed,
+            attribution: dto.attribution
+        )
+    }
+
+    // MARK: - Final rewrite
+
+    /// Replaces the `.jsonl` (and `.md`, when rendered) with `segments`,
+    /// rendered exactly as ``append(_:)-(FinalizedSegmentDTO)`` would, and
+    /// closes the writer. Used once, at stop, to apply final speaker labels.
+    ///
+    /// Each file is replaced atomically: both new versions are first written
+    /// and flushed to temporary files in the same directory, then renamed over
+    /// the originals, `.jsonl` first. If the process dies at any point, each
+    /// file is either the complete old or the complete new version. A failure
+    /// before the first rename leaves both originals. If the `.md` rename
+    /// fails after the `.jsonl` one succeeded, the `.jsonl` (canonical) has
+    /// the new content, the `.md` keeps the old, and the thrown
+    /// ``RewriteError/readableNotUpdated(_:)`` says so. No temporary file
+    /// remains after a throw.
+    public func rewrite(_ segments: [FinalizedSegmentDTO]) throws {
+        close()
+        let lines = segments.compactMap(Self.normalized)
+        var jsonl = Data()
+        for dto in lines {
+            jsonl.append(try encoder.encode(dto))
+            jsonl.append(0x0A)
+        }
+        var staged: [(temp: URL, target: URL)] = []
+        defer { for file in staged { try? FileManager.default.removeItem(at: file.temp) } }
+        staged.append((try Self.stage(jsonl, beside: outputURL), outputURL))
+        if let readableURL, let readableHeader {
+            let md = readableHeader + lines.map { Self.readableLine(for: $0) + "\n" }.joined()
+            staged.append((try Self.stage(Data(md.utf8), beside: readableURL), readableURL))
+        }
+        while let file = staged.first {
+            guard rename(file.temp.path, file.target.path) == 0 else {
+                // Only the `.md` can fail here after the `.jsonl` was replaced.
+                if file.target != outputURL { throw RewriteError.readableNotUpdated(file.target) }
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: file.target.path])
+            }
+            staged.removeFirst()
+        }
+        segmentCount = lines.count
+    }
+
+    /// Why ``rewrite(_:)`` left the `.md` behind the `.jsonl`.
+    public enum RewriteError: Error, CustomStringConvertible {
+        /// The `.jsonl` was replaced but the readable `.md` at this URL could
+        /// not be; it still holds the live labels.
+        case readableNotUpdated(URL)
+
+        public var description: String {
+            switch self {
+            case .readableNotUpdated(let url):
+                return "the readable transcript \(url.lastPathComponent) could not be updated " +
+                    "(it keeps the live labels; the .jsonl has the final ones)"
+            }
+        }
+    }
+
+    /// Writes `data` to a new temporary file next to `url` and flushes it to
+    /// disk. Returns the temporary file; removes it again on a throw.
+    private static func stage(_ data: Data, beside url: URL) throws -> URL {
+        let temp = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: temp.path])
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: temp)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            return temp
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
         }
     }
 
@@ -247,17 +330,20 @@ public actor TranscriptWriter {
     ///
     /// - With a non-empty (after trimming) `attribution.displayName`:
     ///   `[hh:mm:ss] <displayName> (<source>): text`.
-    /// - Otherwise (no attribution, or no/blank `displayName`): unchanged
+    /// - Else with a non-empty `attribution.speaker`:
+    ///   `[hh:mm:ss] <speaker> (<source>): text`.
+    /// - Otherwise (no attribution, or no/blank name and speaker): unchanged
     ///   `[hh:mm:ss] source: text`.
     ///
-    /// A blank/whitespace-only `displayName` is treated the same as `nil`
-    /// defensively; this does not mutate the stored attribution, only the
-    /// rendered string.
+    /// A blank/whitespace-only `displayName` or `speaker` is treated the same
+    /// as `nil` defensively; this does not mutate the stored attribution, only
+    /// the rendered string.
     static func readableLine(for dto: FinalizedSegmentDTO) -> String {
         let stamp = timestamp(from: dto.start)
-        if let name = dto.attribution?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !name.isEmpty {
-            return "[\(stamp)] \(name) (\(dto.source.rawValue)): \(dto.text)"
+        for label in [dto.attribution?.displayName, dto.attribution?.speaker] {
+            if let name = label?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return "[\(stamp)] \(name) (\(dto.source.rawValue)): \(dto.text)"
+            }
         }
         return "[\(stamp)] \(dto.source.rawValue): \(dto.text)"
     }

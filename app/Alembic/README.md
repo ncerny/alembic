@@ -32,12 +32,22 @@ bash build.sh --help        # usage
 
 `build.sh` is the **canonical packaging entry point**. It:
 
-1. Performs a clean SwiftPM release build (Swift 6 strict concurrency).
-2. Assembles `build/Alembic.app` (copies the executable + `Info.plist`).
-3. **Codesigns** the bundle — with a stable identity when one is available
+1. Fetches (or re-verifies) the voice-diarization models with `fetch-models.sh`.
+2. Performs a clean SwiftPM release build (Swift 6 strict concurrency).
+3. Assembles `build/Alembic.app`: copies the executable + `Info.plist`, and puts
+   `FBank.mlmodelc`, `Embedding.mlmodelc` and `THIRD-PARTY-NOTICES.md` into
+   `Contents/Resources`.
+4. **Codesigns** the bundle — with a stable identity when one is available
    (see [Signing & permissions](#signing--permissions)), otherwise ad-hoc.
-4. **Verifies** the signature (`codesign --verify`) before reporting success.
-5. Prints run instructions and the transcript output location.
+5. **Verifies** the signature (`codesign --verify`) before reporting success.
+6. Prints run instructions and the transcript output location.
+
+**The first build needs network.** `fetch-models.sh` downloads the two Core ML
+speaker models (about 15 MB) from a pinned Hugging Face revision into
+`app/Alembic/Models/` (gitignored) and checks every file against the SHA-256
+list in `models.sha256`. A model with any mismatched or missing file is not
+installed, and the build stops. Later builds reuse the verified copy with no
+network. The app itself never downloads the models; see [Privacy](#privacy).
 
 The app is **menu-bar-only** (`LSUIElement`): after launch there is no Dock icon
 and no window — look for the Alembic icon in the macOS menu bar.
@@ -45,15 +55,19 @@ and no window — look for the Alembic icon in the macOS menu bar.
 ## CI & releases
 
 - **CI** (`.github/workflows/ci.yml`) runs on every pull request and push to `main` on a
-  `macos-26` runner: `swift run AlembicCheck`, the privacy audit, and `bash build.sh`
-  (ad-hoc signed, to prove the bundle assembles).
+  `macos-26` runner: `swift run AlembicCheck`, the privacy audit, **Fetch diarization
+  models** (`bash fetch-models.sh`), **Diarize three synthetic voices** (three built-in
+  `say` voices, each speaking twice in turn, run through `AlembicCheck diarize` with
+  3-second fixed windows; the step fails unless exactly three speakers are found), and
+  `bash build.sh` (ad-hoc signed, to prove the bundle assembles).
 - **Releases** (`.github/workflows/release.yml`) use
   [release-please](https://github.com/googleapis/release-please): every push to `main`
   updates a release PR whose version and `CHANGELOG.md` come from Conventional Commits
   (`fix:` → patch, `feat:` → minor; before 1.0.0 a breaking change bumps minor).
   The release PR is **approved and set to auto-merge** automatically, so it merges as
   soon as CI passes; that tags `vX.Y.Z`, creates the GitHub Release, and a macOS job
-  builds the tag, signs it with the **Alembic Self-Signed** identity (same as local
+  builds the tag through `build.sh` (so it fetches and bundles the models the same
+  way), signs it with the **Alembic Self-Signed** identity (same as local
   builds, so permission grants survive updates), and attaches
   `Alembic-X.Y.Z-macos-arm64.zip` plus its `.sha256`. Net effect: merging a `feat`/`fix`
   PR ships a release a few minutes later; `chore`/`ci`/`docs`-only changes don't.
@@ -135,6 +149,7 @@ none are part of the automated suite.
 | `swift run AlembicCheck audio-watch [seconds]` | Live meter/level watch for the audio pipeline. | Microphone, Screen Recording |
 | `swift run AlembicCheck ax-dump [bundle-prefix] [--out path] [--max-visits n]` | Dumps the Accessibility tree of a running app (default: Teams) — used to re-derive `TeamsChatPoster`'s AX markers after a Teams UI update. | Accessibility |
 | `swift run AlembicCheck ax-watch <bundle-prefix> [--window-title <substring>] [--seconds n] [--interval seconds] [--attr name]... [--out dir] [--max-visits n]` | Snapshots an app's Accessibility tree repeatedly and reports which nodes change, appear or disappear — used to find where a meeting app exposes its active-speaker indicator. | Accessibility |
+| `swift run AlembicCheck diarize <audio-file>... [--segment-seconds <n>] [--expect-speakers <n>] [--models <dir>]` | Runs audio files, as far-end audio on one timeline, through the production voice diarizer and Core ML embedder; prints speakers found, speech per speaker, segments, label switches, timing, and how many live labels changed at stop. | Speech models for recognizer mode; none with `--segment-seconds`. The diarization models (`bash fetch-models.sh`, default `Models/`) |
 | `swift run AlembicCheck frame-dump [bundle-prefix] [--meeting-title <title-prefix> \| --window-id <CGWindowID> \| --list-windows] [--out <path>] [--frames <n>] [--interval <seconds>] [--include-images]` | Captures live Teams meeting frames — **video only, no microphone/Speech Recognition** — and dumps OCR text/bounding boxes plus the catalogued `SpeakerLabelCatalog` regions and marker colors, to re-derive its geometry after a Teams UI change (SR-22). | **Screen Recording only** |
 
 `ax-watch` details: run it during a live call while different people talk.
@@ -156,6 +171,19 @@ matched app (Electron apps expose web content only when asked) and turns it
 back off on exit if it was the one that turned it on. Chrome does not support
 the attribute and exposed its web content without it when tested. A
 `baseline.txt` with no `AXWebArea` nodes means web content was not exposed.
+
+`diarize` details: segments come from the on-device recognizer
+(`SpeechAnalyzerEngine`, as in the app) by default, or from fixed windows of at
+most n seconds with `--segment-seconds n`, which needs no speech models (CI uses
+it). Fixed windows over-split speakers and do not represent the app; use
+recognizer mode to judge accuracy. `--expect-speakers n` makes it exit non-zero
+unless exactly n speakers are found. It also writes the labelled transcript
+(`.jsonl` and `.md`, live labels rewritten with the final ones, as the app does
+at stop) to a new `alembic-diarize-<UUID>` folder in the system temp directory
+and prints the path; in recognizer mode that file holds the recognized text, so
+treat it like any transcript. Unlike the app, the whole input stays in the
+diarizer's buffer and there is no per-segment timeout (the slowest query is
+reported instead).
 
 `frame-dump` details:
 
@@ -239,6 +267,55 @@ Settings are stored in `UserDefaults` under:
 - `alembic.vocabulary.filePath`
 - `alembic.vocabulary.folderPath`
 
+### Speaker labels (voice diarization)
+
+Labels each finalized far-end (`them`) line with `Speaker 1`, `Speaker 2`, …
+by voice, on device, so one remote person keeps one label for the whole call.
+It works with any meeting app; it does not know names.
+
+- **Off by default.** Turn it on in Settings → *Speaker Attribution* → *Label
+  far-end speakers by voice* (`alembic.diarization.enabled`). It applies from the
+  next recording. The toggle is disabled when the build has no speaker models
+  (e.g. a bare `swift build`); `build.sh` bundles them.
+- How it works: the app keeps the last 120 s of far-end audio in memory, embeds
+  each finalized `them` segment's audio with the bundled Core ML models, and
+  gives it the nearest speaker's label live. When the recording stops it
+  re-clusters every segment of the call and rewrites both transcript files with
+  the **final labels, which can differ from the live ones**.
+- While voice labels are on, the Vision speaker-attribution path below is not
+  used for that recording (no video capture, so notifications are not silenced),
+  even if the speaker models are missing or fail to load.
+- If the models are missing, fail to load, or cannot produce an embedding in a
+  warm-up run, the recording starts without labels, and the menu shows why
+  voice labels are off. The first recording after launch loads
+  the models (about 0.8 s on a cold cache, measured on an Apple silicon Mac);
+  later recordings reuse them.
+
+Known limits:
+
+- A recognizer segment that spans two speakers gets one label.
+- Segments shorter than 1.5 s never start a new speaker; they join the nearest one.
+  A recording made only of such short segments is labelled as one speaker at stop.
+- A speaker whose segments of 1.5 s or longer total less than max(4 s, 3% of
+  all labelled speech) is removed at stop, and each of its segments is
+  reassigned to the nearest remaining speaker.
+- Similar voices can merge into one speaker.
+- Live labels can differ from the final ones written at stop.
+- If labelling one segment takes longer than 5 s, labelling stops for the rest
+  of that recording, and the menu shows a warning. That segment stays unlabelled.
+- Stopping a very long recording can take seconds while labels are finalized:
+  0.74 s at 1,000 segments of 1.5 s or longer, 7.9 s at 2,000 (optimized build,
+  synthetic 256-value embeddings, Apple silicon; tracked as GitHub issue #27).
+- If the final labels cannot be written to the `.md` after the `.jsonl` was
+  updated, the `.jsonl` has the final labels, the `.md` keeps the live ones,
+  and the menu warning says the readable file could not be updated.
+- When audio is dropped under load, the recognizer's clock shifts and segment
+  windows can cut the wrong audio.
+
+Accuracy and cost measurements, and what is still unverified (real call audio
+above all), are in
+[`docs/3-speaker-attribution-v2/diarization-record.md`](../../docs/3-speaker-attribution-v2/diarization-record.md).
+
 ### Speaker attribution
 
 > **Frozen.** The Vision OCR path below stays off and is no longer extended. The replacement
@@ -320,7 +397,8 @@ Each line (`FinalizedSegmentDTO`, defined in
 | `end` | Double | Session-relative end time in seconds. |
 | `source` | String | `"you"` (microphone) or `"them"` (meeting audio). |
 | `text` | String | Finalized, trimmed text for the segment. |
-| `attribution` | object \| omitted | Optional provenance `{ "source": String, "confidence": Double?, "displayName": String? }`. Omitted from JSON when `nil`; `displayName` (also optional) is likewise omitted when absent. |
+| `attribution` | object \| omitted | Optional provenance `{ "source": String, "confidence": Double?, "displayName": String?, "speaker": String? }`. Omitted from JSON when `nil`; `displayName` and `speaker` (also optional) are likewise omitted when absent. |
+| `attribution.speaker` | String \| omitted | Voice label `"Speaker N"`, consistent for the whole call. Present on a `them` line whenever the voice diarizer labelled it; after stop it holds the final label. |
 
 Example line:
 
@@ -337,10 +415,21 @@ attribution:
 {"attribution":{"confidence":0.82,"displayName":"Jane Doe","source":"vision"},"end":6.4,"schemaVersion":1,"source":"them","start":4.9,"text":"Let's start with the roadmap"}
 ```
 
+`attribution.source == "voice"` indicates a `Speaker N` label from on-device
+voice diarization (opt-in, any meeting app — see
+[Speaker labels](#speaker-labels-voice-diarization)). It carries `speaker` and a
+confidence, and no `displayName`:
+
+```json
+{"attribution":{"confidence":0.86,"source":"voice","speaker":"Speaker 2"},"end":12.8,"schemaVersion":1,"source":"them","start":10.2,"text":"Let's look at the numbers"}
+```
+
 The `.md` render mirrors each finalized segment as `[hh:mm:ss] source: text`,
-deriving the timestamp from the segment `start`. When the segment carries a
-resolved `attribution.displayName`, the render instead shows
-`[hh:mm:ss] <displayName> (<source>): text`.
+deriving the timestamp from the segment `start`. When the segment carries an
+`attribution.displayName`, the render instead shows
+`[hh:mm:ss] <displayName> (<source>): text`; otherwise, when it carries an
+`attribution.speaker`, it shows `[hh:mm:ss] <speaker> (<source>): text`
+(e.g. `[00:00:10] Speaker 2 (them): …`).
 
 ## Privacy
 
@@ -357,6 +446,13 @@ machine.** Recognition is performed by Apple's **on-device** `SpeechAnalyzer` /
   in `Sources/AlembicKit/Platform/macOS/SpeechAssetManager.swift`). This is a
   one-time download of model files *from* Apple when they are not already
   installed — **no audio is ever sent to Apple**; recognition runs locally.
+- The **voice-diarization models** are downloaded at **build time** by
+  `fetch-models.sh` (run by `build.sh`) and shipped inside the app bundle. At
+  runtime the app only loads them from `Contents/Resources` and never downloads
+  anything. The far-end audio it embeds (a rolling 120 s buffer) and the voice
+  embeddings stay in memory and are never written to disk; only the `Speaker N`
+  labels reach the transcript. Model licenses and attribution:
+  [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 - Transcripts are **sensitive at rest**, stored only under `~/Documents/Alembic/`.
   The resolved path is surfaced in the UI ("Reveal in Finder") so you always
   know where your meeting is stored.
