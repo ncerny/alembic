@@ -12,7 +12,7 @@
     <string>APPL</string>
     <!-- Maintained by release-please (release-please-config.json). -->
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string> <!-- x-release-please-version -->
+    <string>0.2.0</string> <!-- x-release-please-version -->
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
