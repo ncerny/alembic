@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/ncerny/alembic/compare/v0.1.0...v0.2.0) (2026-12-08)
+
+
+### Features
+
+* **diarization:** label far-end speakers by voice, on any meeting app ([#26](https://github.com/ncerny/alembic/issues/26)) ([e531e69](https://github.com/ncerny/alembic/commit/e531e69e260a93480f79a46320b7e0d035a132ca))
+
 ## 0.1.0 (2026-10-19)
 
 
